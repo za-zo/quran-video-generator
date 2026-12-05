@@ -111,12 +111,48 @@ Résultat : sur 50 clips générés, chaque audio et chaque catégorie sont
 utilisés à peu près le même nombre de fois. Pas de boucle, pas de
 répétition ennuyeuse.
 
+## Comment fonctionne la production automatique (Auto Run)
+
+Avant, c'était GitHub Actions qui lançait le robot à heure fixe.
+Maintenant, tout est géré depuis la webapp elle-même, et le robot tourne
+en arrière-plan dans le même serveur que la webapp (déployé sur
+Dokploy).
+
+- **Le réglage** : dans la page **Auto Run**, tu actives/désactives la
+  production automatique avec un interrupteur, tu choisis l'intervalle
+  entre deux exécutions (par défaut 1 heure) et le nombre d'exécutions
+  qui peuvent tourner en même temps (par défaut 1). Tu peux aussi
+  régler les paramètres par défaut de chaque exécution : nombre d'audios,
+  clips par audio, durée, etc.
+- **Le compte à rebours** : la page affiche en permanence l'heure du
+  prochain passage du robot. Quand le compte atteint zéro, le robot
+  prépare une nouvelle exécution et le décompte repart.
+- **Le lancement manuel** : le bouton **Run now** lance une exécution
+  tout de suite, avec les paramètres pré-remplis (modifiables pour cette
+  exécution seulement).
+- **La surveillance en direct** : dans **Executions**, chaque exécution
+  apparaît toute seule, sans rafraîchir la page. Clique sur une
+  exécution : une fenêtre s'ouvre et montre les journaux (logs) qui
+  défilent en direct, avec le statut qui change en temps réel (en
+  attente → en cours → réussi/échoué). On peut même annuler une
+  exécution en un clic. Des filtres (statut, origine, dates, recherche)
+  aident à retrouver n'importe quelle exécution passée.
+
+Comment c'est possible ? Le « worker » (le chef d'orchestre en
+arrière-plan) lit les réglages dans MongoDB toutes les quelques
+secondes, lance le pipeline comme un sous-processus, et recopie tout ce
+que le pipeline affiche dans MongoDB. La webapp, elle, écoute ces
+journaux et les transmet au navigateur en temps réel (SSE — les mêmes
+techniques que les notifications live).
+
 ## Où sont stockées les informations ?
 
 - **MongoDB** : c'est le carnet de notes du robot. Il y enregistre la
   liste des audios, catégories, vidéos, les compteurs d'usage, les
-  silences détectés, et l'historique de toutes les générations (ce
-  qu'on appelle les « exécutions » et les « slices »).
+  silences détectés, l'historique de toutes les générations (ce
+  qu'on appelle les « exécutions » et les « slices »), les réglages
+  de la production automatique, et les journaux (logs) de chaque
+  exécution.
 - **Cloudinary** : c'est le coffre des vidéos. Les MP4 finaux y sont
   hébergés de façon permanente, accessibles par URL. Le robot ne
   garde aucune vidéo en local après une exécution.

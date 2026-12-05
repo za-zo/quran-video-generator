@@ -38,6 +38,7 @@ from src.database.repository import (
     ExecutionRunRepo,
     ExecutionSliceRepo,
     VideoRepo,
+    _oid,
     ensure_indexes,
 )
 from src.exceptions import AppBaseException
@@ -154,12 +155,21 @@ def cmd_generate(args: argparse.Namespace, settings: Settings) -> int:
     rng = random.Random(args.seed) if args.seed is not None else random.Random()
     db = get_db()
 
+    # Optional pre-created execution id (set by the background scheduler
+    # worker). When present, the orchestrator transitions the queued doc
+    # to running instead of inserting a new one — this is what keeps the
+    # webapp's live executions view in sync with the run.
+    execution_id: str | None = args.execution_id or None
+
     # --- Graceful shutdown handler ---
     def handle_interrupt(signum, frame):
         sig_name = signal.Signals(signum).name
         log.warning("Received %s. Marking run and pending slices as canceled...", sig_name)
         try:
-            runs = db["executions"].find({"status": "running", "github_run_id": settings.github_run_id})
+            if execution_id:
+                runs = db["executions"].find({"_id": _oid(execution_id)})
+            else:
+                runs = db["executions"].find({"status": "running", "github_run_id": settings.github_run_id})
             for run in runs:
                 db["executions"].update_one({"_id": run["_id"]}, {"$set": {"status": "canceled", "completed_at": datetime.now(timezone.utc)}})
                 db["execution_slices"].update_many(
@@ -180,7 +190,7 @@ def cmd_generate(args: argparse.Namespace, settings: Settings) -> int:
         settings=settings,
         rng=rng,
     )
-    results = orchestrator.run_batch(audio_count=audio_count)
+    results = orchestrator.run_batch(audio_count=audio_count, execution_id=execution_id)
     succeeded = sum(1 for r in results if r.status == "success")
     failed = sum(1 for r in results if r.status == "failed")
     print(f"\nGeneration complete: {succeeded} succeeded, {failed} failed, {len(results)} total.")
@@ -299,6 +309,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="override category_cooldown from config")
     p_gen.add_argument("--seed", type=int, default=None,
                        help="RNG seed for reproducible selection")
+    p_gen.add_argument("--execution-id", type=str, default=None,
+                       help="(worker use) id of a pre-created queued execution "
+                            "document to run under, instead of creating a new one")
     p_gen.set_defaults(func=cmd_generate)
 
     p_analyze = sub.add_parser(

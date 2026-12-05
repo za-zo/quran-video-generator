@@ -1,0 +1,32 @@
+# Local end-to-end run of the full stack (webapp + background worker in one
+# container), mirroring the Dokploy deployment. Create a .env file first
+# (copy .env.example and fill in your MongoDB/Cloudinary credentials), then:
+#
+#     docker compose up --build
+#
+#     open http://localhost:3000
+#
+# Dokploy does NOT need this file — it builds the Dockerfile directly. This
+# compose file exists for local testing convenience only.
+#
+# NOTE: keep exactly one replica: the worker assumes it is the single
+# scheduler (an advisory lock in MongoDB protects against accidental
+# horizontal scaling, but the webapp + worker are designed to run together).
+
+services:
+  quran-video-generator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: quran-video-generator
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      PORT: "3000"
+      QVG_CONFIG_FILE: config.example.yaml
+      # Override to taste:
+      # QVG_WORKER_ENABLED: "1"
+      # QVG_WORKER_MAX_RUN_SECONDS: "14400"

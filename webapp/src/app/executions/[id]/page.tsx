@@ -9,6 +9,8 @@ import { StatusBadge } from "@/components/StatusBadge";
 import { Pagination } from "@/components/Pagination";
 import { BackLink } from "@/components/BackLink";
 import { SortBar, type SortOption } from "@/components/SortBar";
+import { TriggerBadge } from "@/components/TriggerBadge";
+import { ViewLogsButton } from "@/components/ViewLogsButton";
 import { formatDuration, formatRelative, formatTimestamp } from "@/lib/format";
 
 const DEFAULT_PAGE_SIZE = 30;
@@ -145,10 +147,14 @@ export default async function ExecutionDetailPage({
   );
 
   const githubRepo = process.env.GITHUB_REPO || "";
-  const actionsUrl =
-    githubRepo && (run as any).github_run_id
-      ? `https://github.com/${githubRepo}/actions/runs/${(run as any).github_run_id}`
-      : null;
+  const legacyGithubRun =
+    githubRepo &&
+    (run as any).github_run_id &&
+    /^\d+$/.test(String((run as any).github_run_id)) &&
+    !(run as any).trigger; // only legacy Actions runs, not auto/manual labels
+  const actionsUrl = legacyGithubRun
+    ? `https://github.com/${githubRepo}/actions/runs/${(run as any).github_run_id}`
+    : null;
 
   const tabs = [
     { label: "all", value: null },
@@ -173,22 +179,34 @@ export default async function ExecutionDetailPage({
     <>
       <PageHeader
         eyebrow="PIPELINE / RUN"
-        title="Execution Run"
-        actions={<StatusBadge status={(run as any).status} />}
+        title={(run as any).run_label || (run as any).github_run_id || "Execution Run"}
+        actions={
+          <div className="flex items-center gap-3">
+            <StatusBadge status={(run as any).status} />
+            <ViewLogsButton execution={run as any} />
+          </div>
+        }
         meta={
-          <span>
+          <span className="flex items-center gap-3 flex-wrap">
+            <TriggerBadge trigger={(run as any).trigger} />
             <span className="num text-xs">{String(run._id)}</span>
-            {" · "}
-            created {formatTimestamp((run as any).created_at)}
+            <span>·</span>
+            <span>created {formatTimestamp((run as any).created_at)}</span>
+            {(run as any).started_at && (
+              <>
+                <span>·</span>
+                <span>started {formatTimestamp((run as any).started_at)}</span>
+              </>
+            )}
             {(run as any).completed_at && (
               <>
-                {" · "}
-                completed {formatTimestamp((run as any).completed_at)}
+                <span>·</span>
+                <span>completed {formatTimestamp((run as any).completed_at)}</span>
               </>
             )}
             {actionsUrl && (
               <>
-                {" · "}
+                <span>·</span>
                 <a
                   href={actionsUrl}
                   target="_blank"

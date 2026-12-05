@@ -1,0 +1,32 @@
+# Everything not needed inside the Docker build context.
+# Keeps the context small and the cache effective.
+
+.git
+.github
+.gitignore
+*.md
+.env
+.env.*
+!.env.example
+
+# Local media + pipeline outputs (never bake into the image)
+audios/
+videos/
+output/
+temp/
+logs/
+data/
+
+# Local state
+node_modules/
+webapp/node_modules/
+webapp/.next/
+*.log
+*.mp4
+*.mp3
+
+# Tests + dev tooling (not needed at runtime)
+tests/
+scripts/
+netlify.toml
+docker-compose.yml

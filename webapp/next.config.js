@@ -1,6 +1,10 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  // Docker deployment (Dokploy): emit a self-contained server build
+  // (.next/standalone) so the runtime image doesn't need node_modules.
+  // See Dockerfile at the repository root.
+  output: "standalone",
   // MongoDB is connected server-side only; nothing extra needed here.
 
   experimental: {

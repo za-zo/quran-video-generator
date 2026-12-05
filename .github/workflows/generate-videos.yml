@@ -1,33 +1,22 @@
-# Quran Video Generator – scheduled + manual clip generation.
+# Quran Video Generator – manual (emergency) clip generation.
 #
-# Runs the Python pipeline on an ephemeral GitHub Actions runner:
-#   1. Downloads the source media files listed in MongoDB (audios + videos)
-#      into a runner-local temp directory.
-#   2. Builds the final MP4 via FFmpeg (re-encode pipeline, closed GOP).
-#   3. Uploads the MP4 to Cloudinary.
-#   4. Writes the Cloudinary URL + metadata back to MongoDB (executions doc).
-#   5. The temp directory is discarded automatically when the job ends.
+# ⚠️ AUTO-PRODUCTION MOVED TO DOKPLOY — the scheduled cron below is
+# DISABLED. The background worker (worker/scheduler.py, running in the
+# Dokploy container) now executes the pipeline based on the settings
+# managed from the webapp's "Auto Run" page (interval, params, max
+# concurrent runs, live logs). See DEPLOY_DOKPLOY.md.
 #
-# Required repository secrets
-# ---------------------------
+# This workflow_dispatch trigger is kept as a fallback for emergencies:
+# runs triggered here appear in the webapp like any other run, but their
+# logs are NOT captured (Actions keeps them in its own UI).
+#
+# Required repository secrets (unchanged)
+# ----------------------------------------
 # MONGODB_URI              – MongoDB Atlas connection string
 # MONGODB_DB_NAME          – database name (default: quran_video_generator)
 # CLOUDINARY_CLOUD_NAME    – Cloudinary cloud name
 # CLOUDINARY_API_KEY       – Cloudinary API key
 # CLOUDINARY_API_SECRET    – Cloudinary API secret
-#
-# Tuning the schedule
-# -------------------
-# Edit the `cron:` line below. Current default: 04:00 UTC daily (matches
-# a low-traffic window for most regions). The schedule is independent of
-# the manual trigger; both can fire in the same day.
-#
-# Batch resilience
-# ----------------
-# A run with at least one successful clip exits 0 (the Actions run shows
-# green). Only when literally nothing succeeded does the step exit non-zero
-# so the Actions run shows red. Failed individual clips are still recorded
-# as `failed` executions in MongoDB for later inspection via the webapp.
 
 name: generate-videos
 
@@ -75,9 +64,11 @@ on:
         default: false
         type: boolean
 
-  schedule:
-    # 04:00 UTC daily — change to suit your traffic patterns.
-    - cron: "0 4 * * *"
+  # schedule:
+  #   DISABLED — auto-production now runs in the Dokploy container via the
+  #   webapp's /auto-run settings (worker/scheduler.py). Re-enable only if
+  #   you move back to GitHub Actions for scheduling:
+  #   - cron: "0 4 * * *"
 
 permissions:
   contents: read

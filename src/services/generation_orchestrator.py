@@ -22,7 +22,7 @@ from pymongo.database import Database
 from src.config.settings import Settings
 from src.database.repository import (
     AudioRepo, CategoryRepo, ExecutionRunRepo, ExecutionSliceRepo,
-    VideoRepo, ensure_indexes,
+    VideoRepo, ensure_indexes, _oid,
 )
 from src.exceptions import AppBaseException, InsufficientAudioDurationError
 from src.models import AudioClip, AudioRecord, GenerationJobResult
@@ -61,12 +61,26 @@ class GenerationOrchestrator:
         )
         self.video_processor = video_processor or VideoProcessor(settings)
 
-    def run_batch(self, audio_count: int) -> list[GenerationJobResult]:
+    def run_batch(
+        self,
+        audio_count: int,
+        *,
+        execution_id: str | None = None,
+    ) -> list[GenerationJobResult]:
         ensure_indexes(self.db)
 
-        run_doc = self.run_repo.create(self.settings.github_run_id)
+        if execution_id:
+            # Pre-created run (manual trigger or scheduled auto run started
+            # by the background worker). Transition queued → running while
+            # preserving the trigger / params / run_label metadata the
+            # webapp relies on.
+            self.run_repo.mark_running(execution_id, self.settings.github_run_id)
+            run_doc = {"_id": _oid(execution_id)}
+        else:
+            # Legacy path (GitHub Actions / local CLI): create the run doc.
+            run_doc = self.run_repo.create(self.settings.github_run_id)
         execution_id = str(run_doc["_id"])
-        log.info("Created execution run id=%s", execution_id)
+        log.info("Execution run id=%s", execution_id)
 
         pipeline_log.batch_start(
             audio_count=audio_count,

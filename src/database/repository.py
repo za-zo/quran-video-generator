@@ -377,8 +377,20 @@ class VideoRepo:
 
 # --- ExecutionRunRepo (Le run global) ---------------------------------------
 
+# Statuses an execution run can go through. `queued` is set by the webapp
+# (manual trigger) or the Dokploy scheduler worker (auto schedule) BEFORE
+# the pipeline process starts; `running` is set by the pipeline itself.
+RUN_STATUSES = ("queued", "running", "success", "failed", "partial", "canceled")
+
+
 class ExecutionRunRepo:
-    """Owns the `executions` collection (one document per GitHub Actions run)."""
+    """Owns the `executions` collection (one document per pipeline run).
+
+    Runs used to be created exclusively by GitHub Actions (`github_run_id`).
+    They can now also be pre-created as `queued` documents by the webapp /
+    scheduler worker and then transitioned to `running` by the pipeline via
+    ``mark_running`` — this is how the background auto-production works.
+    """
 
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -388,7 +400,11 @@ class ExecutionRunRepo:
         doc = {
             "status": "running",
             "github_run_id": github_run_id,
+            "trigger": "github",
+            "run_label": github_run_id or None,
+            "params": None,
             "created_at": _utcnow(),
+            "started_at": _utcnow(),
             "completed_at": None,
             "success_count": 0,
             "failed_count": 0,
@@ -396,6 +412,24 @@ class ExecutionRunRepo:
         }
         res = self.col.insert_one(doc)
         return {**doc, "_id": res.inserted_id}
+
+    def mark_running(self, run_id: str, github_run_id: str) -> None:
+        """Transition a pre-created (queued) run to running.
+
+        Used by the pipeline when it is started with ``--execution-id`` by
+        the scheduler worker: the document already exists with status
+        ``queued`` (created by the webapp for manual runs, or by the worker
+        for scheduled runs) and carries ``trigger`` / ``params`` /
+        ``run_label`` metadata that must be preserved.
+        """
+        self.col.update_one(
+            {"_id": _oid(run_id), "status": "queued"},
+            {"$set": {
+                "status": "running",
+                "github_run_id": github_run_id,
+                "started_at": _utcnow(),
+            }},
+        )
 
     def increment_counters(self, run_id: str, success: bool) -> None:
         field = "success_count" if success else "failed_count"
