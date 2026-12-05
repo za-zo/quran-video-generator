@@ -30,9 +30,17 @@ Network Access → Add IP Address → add your Dokploy server's public IP
 1. In Dokploy, create a **Project** (e.g. `quran-video-generator`).
 2. Inside it, create a service → **Docker** type → **Git** provider.
 3. Connect the `za-zo/quran-video-generator` repository, branch `main`.
-4. Dokploy autodetects the **`Dockerfile`** at the repo root — keep it.
-5. **Port**: set the exposed port to `3000` (the container listens on
-   `3000` by default; change with the `PORT` variable if needed).
+4. Either source type works:
+   - **Dockerfile**: Dokploy autodetects the repo-root `Dockerfile` — keep it.
+   - **Docker Compose**: Dokploy uses `docker-compose.yml`. The published
+     port follows the `PORT` variable from the service's *Environment* tab
+     (default `3000`).
+5. **Port**: the webapp listens on `3000` by default. If the host's 3000
+   is already taken — **Dokploy's own UI listens on 3000** — set
+   `PORT=3034` (or any free port) in the *Environment* tab before the
+   first deploy. With the Compose source, `PORT` moves the published host
+   port too; with the Dockerfile source, just set the service's *Port*
+   field to `3000` and access the app through a Dokploy domain.
 
 ## 3. Environment variables
 
@@ -50,7 +58,9 @@ Optional:
 
 | Variable                    | Default | Purpose                                              |
 | --------------------------- | ------- | ---------------------------------------------------- |
-| `PORT`                      | `3000`  | webapp port inside the container                    |
+| `PORT`                      | `3000`  | webapp port inside the container **and** (Compose
+                                       source) the host-published port. Set e.g.
+                                       `3034` if the host's 3000 is taken        |
 | `QVG_WORKER_ENABLED`        | `1`     | `0` runs the webapp only (disables auto-production) |
 | `QVG_WORKER_MAX_RUN_SECONDS`| `14400` | hard cap per pipeline run (4 hours)                  |
 
@@ -123,14 +133,16 @@ it works exactly as before, but its logs are NOT captured in the webapp
 
 ```bash
 cp .env.example .env   # fill in your credentials
+# port 3000 taken? add PORT=3034 to .env
 docker compose up --build
-# open http://localhost:3000
+# open http://localhost:3034 (or http://localhost:3000)
 ```
 
 ## Troubleshooting
 
 | Symptom                              | Fix                                                        |
 | ------------------------------------ | ---------------------------------------------------------- |
+| Deploy fails: **`Bind for 0.0.0.0:3000 failed: port is already allocated`** | Another service (often Dokploy's own UI) owns the host's 3000. Set `PORT=3034` (or any free port) in the service's *Environment* tab and redeploy — the Compose file maps `"${PORT:-3000}:${PORT:-3000}"`. |
 | `/auto-run` shows **SCHEDULER OFFLINE** | The worker isn't heartbeating — check container logs (`docker service logs …`). Verify `QVG_WORKER_ENABLED` is not `0`. |
 | Runs stay **queued** forever         | Same as above — the worker is what starts queued runs.     |
 | Run fails fast, logs mention missing Cloudinary/Mongo credentials | The env vars aren't set on the service. |

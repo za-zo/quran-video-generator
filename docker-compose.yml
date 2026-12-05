@@ -4,10 +4,15 @@
 #
 #     docker compose up --build
 #
-#     open http://localhost:3000
+#     open http://localhost:${PORT:-3000}
 #
-# Dokploy does NOT need this file — it builds the Dockerfile directly. This
-# compose file exists for local testing convenience only.
+# Dokploy "Compose" deployments use this file too (it builds the same
+# Dockerfile). "Dockerfile" deployments don't need it.
+#
+# PORT (from .env) drives BOTH the host-published port and the port the
+# webapp listens on inside the container — they can never drift apart.
+# Set PORT=3034 in .env when the host's 3000 is already taken
+# (Dokploy's own UI listens on 3000 by default).
 #
 # NOTE: keep exactly one replica: the worker assumes it is the single
 # scheduler (an advisory lock in MongoDB protects against accidental
@@ -20,12 +25,17 @@ services:
       dockerfile: Dockerfile
     image: quran-video-generator
     restart: unless-stopped
+    # Same value on both sides so the published port and the webapp port
+    # always match; defaults to 3000 when PORT is not set in .env.
     ports:
-      - "3000:3000"
+      - "${PORT:-3000}:${PORT:-3000}"
     env_file:
       - .env
     environment:
-      PORT: "3000"
+      # NOTE: do NOT hardcode PORT here — `environment` overrides `env_file`,
+      # which would silently pin the webapp to 3000 while the host port
+      # above follows .env. PORT flows in from .env (or the Dockerfile
+      # default of 3000).
       QVG_CONFIG_FILE: config.example.yaml
       # Override to taste:
       # QVG_WORKER_ENABLED: "1"
