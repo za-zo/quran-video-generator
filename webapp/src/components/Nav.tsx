@@ -33,6 +33,7 @@ type Counts = {
   videos: number;
   execs: number;
   outputs: number;
+  captions: number;
 };
 
 const EMPTY_COUNTS: Counts = {
@@ -41,6 +42,7 @@ const EMPTY_COUNTS: Counts = {
   videos: 0,
   execs: 0,
   outputs: 0,
+  captions: 0,
 };
 
 export function Nav() {
@@ -70,6 +72,7 @@ export function Nav() {
     { href: "/auto-run", label: "Auto Run", count: null, eyebrow: "PIPELINE" },
     { href: "/executions", label: "Executions", count: counts.execs, eyebrow: "PIPELINE" },
     { href: "/auto-post", label: "Auto Post", count: null, eyebrow: "PUBLISHING" },
+    { href: "/captions", label: "Captions", count: counts.captions, eyebrow: "PUBLISHING" },
     { href: "/outputs", label: "Outputs", count: counts.outputs, eyebrow: "GALLERY" },
   ];
 

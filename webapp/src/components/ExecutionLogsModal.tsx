@@ -26,6 +26,13 @@ import type {
   RunParams,
 } from "@/lib/types";
 
+/** The raw params.platform value of a post execution ("random" or a channel id). */
+function postParamsPlatform(execution: ExecutionRunDoc | null): string | null {
+  if (!execution || execution.kind !== "post") return null;
+  const p = (execution.params ?? null) as PostRunParams | null;
+  return p?.platform ?? null;
+}
+
 const MAX_RENDERED_LINES = 1500;
 
 function lineClass(line: string): string {
@@ -65,6 +72,39 @@ export function ExecutionLogsModal({
   const [canceling, setCanceling] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  // Resolve the target channel id → "TikTok - Account" for post runs
+  // (reads the local cache — zero Buffer requests).
+  const [channelLabel, setChannelLabel] = useState<string | null>(null);
+  const postPlatformId = postParamsPlatform(execution);
+
+  useEffect(() => {
+    if (!postPlatformId || postPlatformId === "random") {
+      setChannelLabel(null);
+      return;
+    }
+    let cancelled = false;
+    fetch("/api/auto-post/channels", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((data: any) => {
+        if (cancelled) return;
+        const ch = (data?.organizations ?? [])
+          .flatMap((org: any) => org?.channels ?? [])
+          .find((c: any) => String(c?.id) === postPlatformId);
+        if (ch) {
+          const names: Record<string, string> = {
+            tiktok: "TikTok", instagram: "Instagram", facebook: "Facebook",
+          };
+          const platform = names[(ch.service || "").toLowerCase()] ?? ch.service;
+          setChannelLabel(`${platform} - ${ch.name || ch.id}`);
+        } else {
+          setChannelLabel(null);
+        }
+      })
+      .catch(() => setChannelLabel(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [postPlatformId]);
 
   // --- SSE subscription ----------------------------------------------------
   useEffect(() => {
@@ -137,7 +177,13 @@ export function ExecutionLogsModal({
   const paramChips = useMemo(() => {
     if (postParams) {
       const chips: { label: string; value: string }[] = [
-        { label: "platform", value: postParams.platform || "random" },
+        {
+          label: "platform",
+          value:
+            postParams.platform === "random" || !postParams.platform
+              ? "random"
+              : channelLabel ?? "custom channel",
+        },
         { label: "mode", value: postParams.post_mode || "now" },
       ];
       if (postParams.caption)
@@ -159,7 +205,7 @@ export function ExecutionLogsModal({
       chips.push({ label: "logs", value: params.log_level });
     return chips;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [params, postParams]);
+  }, [params, postParams, channelLabel]);
 
   const visibleLines = useMemo(
     () => lines.slice(-MAX_RENDERED_LINES),

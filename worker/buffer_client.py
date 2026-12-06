@@ -29,6 +29,26 @@ API summary (see https://developers.buffer.com):
 The client is intentionally dependency-light (``requests`` only) and raises
 ``BufferAPIError`` with an operator-readable message on every failure path:
 the worker just logs the message into the execution popup.
+
+Quota-friendly request logging
+-------------------------------
+Buffer's free plan allows only ~1000 API requests / 30 days, so every call
+matters. The client therefore:
+
+  * accepts an ``on_request(name, ok, detail)`` callback that the worker
+    wires to the ``buffer_request_logs`` MongoDB collection — EVERY request
+    (successful or failed, GraphQL or upload) is recorded with a
+    human-readable name so operators can audit exactly what consumes quota;
+  * never calls read-only "account info" queries (organizations /
+    channels) — that data is cached once in MongoDB by the webapp's
+    "Refresh from Buffer" button and read back from the cache at post
+    time;
+  * polls the asset status sparingly (15s → 30s → 60s backoff) since the
+    upload endpoint already long-waits up to 30s server-side
+    (``Prefer: wait=30``).
+
+A post therefore costs 1 upload request + 1 createPost request (plus an
+occasional status poll for slow videos) — nothing else.
 """
 
 from __future__ import annotations
@@ -44,6 +64,17 @@ UPLOADS_URL = "https://uploads.buffer.com"
 # Asset status values returned by the assets query.
 ASSET_READY = "ready"
 ASSET_FAILED = "failed"
+
+# Human-readable request names recorded via on_request (and shown in the
+# Buffer request-log page of the webapp).
+REQ_ORGS = "Get Buffer organizations (account info)"
+REQ_CHANNELS = "Get Buffer channels (account info)"
+REQ_UPLOAD = "Upload video to Buffer"
+REQ_ASSET_STATUS = "Check video processing status"
+REQ_CREATE_POST = "Create Buffer post"
+
+# Callback signature: (request_name, ok, detail).
+OnRequest = Callable[[str, bool, str], None]
 
 
 class BufferAPIError(Exception):
@@ -84,13 +115,33 @@ def _extract_asset_status(payload: Any) -> str | None:
 
 
 class BufferClient:
-    """Tiny GraphQL + uploads client, safe to instantiate per request."""
+    """Tiny GraphQL + uploads client, safe to instantiate per request.
 
-    def __init__(self, api_key: str, *, timeout: float = 30.0) -> None:
+    ``on_request`` (optional) is invoked once per network request with
+    ``(name, ok, detail)`` so callers can persist a request log (quota
+    audit) — the callback must never raise (exceptions are swallowed).
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        timeout: float = 30.0,
+        on_request: OnRequest | None = None,
+    ) -> None:
         if not api_key:
             raise BufferAPIError("no Buffer API key configured")
         self.api_key = api_key
         self.timeout = timeout
+        self.on_request = on_request
+
+    def _report(self, name: str, ok: bool, detail: str = "") -> None:
+        if self.on_request is None:
+            return
+        try:
+            self.on_request(name, ok, detail)
+        except Exception:  # noqa: BLE001 — logging must never break a post
+            pass
 
     # --- Low-level helpers -------------------------------------------------------
 
@@ -100,49 +151,67 @@ class BufferClient:
             "Content-Type": "application/json",
         }
 
-    def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
-        """POST one GraphQL request; raise on transport / GraphQL errors."""
+    def graphql(
+        self,
+        query: str,
+        variables: dict[str, Any] | None = None,
+        *,
+        name: str = "Buffer GraphQL request",
+    ) -> dict[str, Any]:
+        """POST one GraphQL request; raise on transport / GraphQL errors.
+
+        ``name`` is the human-readable label reported through ``on_request``.
+        """
+        ok = False
+        detail = ""
         try:
-            resp = requests.post(
-                API_URL,
-                headers=self._headers(),
-                json={"query": query, "variables": variables or {}},
-                timeout=self.timeout,
-            )
-        except requests.RequestException as exc:
-            raise BufferAPIError(f"Buffer API unreachable: {exc}") from exc
+            try:
+                resp = requests.post(
+                    API_URL,
+                    headers=self._headers(),
+                    json={"query": query, "variables": variables or {}},
+                    timeout=self.timeout,
+                )
+            except requests.RequestException as exc:
+                raise BufferAPIError(f"Buffer API unreachable: {exc}") from exc
 
-        if resp.status_code == 401:
-            raise BufferAPIError(
-                "Buffer API rejected the key (401 Unauthorized) — check the API key "
-                "in the Auto Post settings"
-            )
-        if resp.status_code == 429:
-            retry = resp.headers.get("Retry-After")
-            raise BufferAPIError(
-                "Buffer API rate limit hit (429)"
-                + (f" — retry after {retry}s" if retry else "")
-            )
-        if resp.status_code >= 400:
-            raise BufferAPIError(
-                f"Buffer API error HTTP {resp.status_code}: {resp.text[:300]}"
-            )
+            if resp.status_code == 401:
+                raise BufferAPIError(
+                    "Buffer API rejected the key (401 Unauthorized) — check the API key "
+                    "in the Auto Post settings"
+                )
+            if resp.status_code == 429:
+                retry = resp.headers.get("Retry-After")
+                raise BufferAPIError(
+                    "Buffer API rate limit hit (429)"
+                    + (f" — retry after {retry}s" if retry else "")
+                )
+            if resp.status_code >= 400:
+                raise BufferAPIError(
+                    f"Buffer API error HTTP {resp.status_code}: {resp.text[:300]}"
+                )
 
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            raise BufferAPIError(f"Buffer API returned invalid JSON: {resp.text[:300]}") from exc
+            try:
+                body = resp.json()
+            except ValueError as exc:
+                raise BufferAPIError(f"Buffer API returned invalid JSON: {resp.text[:300]}") from exc
 
-        errors = body.get("errors")
-        if errors:
-            messages = "; ".join(
-                str(e.get("message") if isinstance(e, dict) else e) for e in errors[:3]
-            )
-            raise BufferAPIError(f"Buffer API error: {messages}")
-        data = body.get("data")
-        if not isinstance(data, dict):
-            raise BufferAPIError(f"Unexpected Buffer API response: {str(body)[:300]}")
-        return data
+            errors = body.get("errors")
+            if errors:
+                messages = "; ".join(
+                    str(e.get("message") if isinstance(e, dict) else e) for e in errors[:3]
+                )
+                raise BufferAPIError(f"Buffer API error: {messages}")
+            data = body.get("data")
+            if not isinstance(data, dict):
+                raise BufferAPIError(f"Unexpected Buffer API response: {str(body)[:300]}")
+            ok = True
+            return data
+        except BufferAPIError as exc:
+            detail = str(exc)
+            raise
+        finally:
+            self._report(name, ok, detail)
 
     # --- Queries -----------------------------------------------------------------
 
@@ -172,13 +241,17 @@ class BufferClient:
     """
 
     def get_organizations(self) -> list[dict[str, Any]]:
-        data = self.graphql(self.ORGS_QUERY)
+        """List the organizations of the key's account (used by Refresh only)."""
+        data = self.graphql(self.ORGS_QUERY, name=REQ_ORGS)
         account = data.get("account") or {}
         orgs = account.get("organizations") or []
         return [o for o in orgs if isinstance(o, dict) and o.get("id")]
 
     def get_channels(self, organization_id: str) -> list[dict[str, Any]]:
-        data = self.graphql(self.CHANNELS_QUERY, {"organizationId": organization_id})
+        """List the channels of one organization (used by Refresh only)."""
+        data = self.graphql(
+            self.CHANNELS_QUERY, {"organizationId": organization_id}, name=REQ_CHANNELS
+        )
         channels = data.get("channels") or []
         return [c for c in channels if isinstance(c, dict) and c.get("id")]
 
@@ -186,7 +259,9 @@ class BufferClient:
         if not ids:
             return []
         data = self.graphql(
-            self.ASSETS_QUERY, {"organizationId": organization_id, "ids": ids}
+            self.ASSETS_QUERY,
+            {"organizationId": organization_id, "ids": ids},
+            name=REQ_ASSET_STATUS,
         )
         edges = ((data.get("assets") or {}).get("edges")) or []
         return [e["node"] for e in edges if isinstance(e, dict) and isinstance(e.get("node"), dict)]
@@ -206,42 +281,51 @@ class BufferClient:
         the asset is still ``processing``, callers should poll
         :meth:`wait_asset_ready` until Buffer marks it ``ready``.
         """
+        ok = False
+        detail = ""
         try:
-            resp = requests.post(
-                f"{UPLOADS_URL}/uploads/url",
-                headers={**self._headers(), "Prefer": "wait=30"},
-                json={
-                    "url": url,
-                    "metadata": {"name": name, "organizationId": organization_id},
-                },
-                timeout=max(self.timeout, 60.0),
-            )
-        except requests.RequestException as exc:
-            raise BufferAPIError(f"Buffer upload request failed: {exc}") from exc
+            try:
+                resp = requests.post(
+                    f"{UPLOADS_URL}/uploads/url",
+                    headers={**self._headers(), "Prefer": "wait=30"},
+                    json={
+                        "url": url,
+                        "metadata": {"name": name, "organizationId": organization_id},
+                    },
+                    timeout=max(self.timeout, 60.0),
+                )
+            except requests.RequestException as exc:
+                raise BufferAPIError(f"Buffer upload request failed: {exc}") from exc
 
-        if resp.status_code == 401:
-            raise BufferAPIError("Buffer upload rejected the key (401 Unauthorized)")
-        if resp.status_code == 429:
-            raise BufferAPIError("Buffer upload rate limit hit (429) — try again later")
-        if resp.status_code >= 400:
-            raise BufferAPIError(
-                f"Buffer upload failed HTTP {resp.status_code}: {resp.text[:300]}"
-            )
+            if resp.status_code == 401:
+                raise BufferAPIError("Buffer upload rejected the key (401 Unauthorized)")
+            if resp.status_code == 429:
+                raise BufferAPIError("Buffer upload rate limit hit (429) — try again later")
+            if resp.status_code >= 400:
+                raise BufferAPIError(
+                    f"Buffer upload failed HTTP {resp.status_code}: {resp.text[:300]}"
+                )
 
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            raise BufferAPIError(
-                f"Buffer upload returned invalid JSON: {resp.text[:300]}"
-            ) from exc
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise BufferAPIError(
+                    f"Buffer upload returned invalid JSON: {resp.text[:300]}"
+                ) from exc
 
-        asset_id = _extract_asset_id(payload)
-        if not asset_id:
-            raise BufferAPIError(
-                f"Buffer upload response missing an asset id: {str(payload)[:300]}"
-            )
-        status = _extract_asset_status(payload) or "processing"
-        return {"id": asset_id, "status": status}
+            asset_id = _extract_asset_id(payload)
+            if not asset_id:
+                raise BufferAPIError(
+                    f"Buffer upload response missing an asset id: {str(payload)[:300]}"
+                )
+            status = _extract_asset_status(payload) or "processing"
+            ok = True
+            return {"id": asset_id, "status": status}
+        except BufferAPIError as exc:
+            detail = str(exc)
+            raise
+        finally:
+            self._report(REQ_UPLOAD, ok, detail)
 
     def wait_asset_ready(
         self,
@@ -254,12 +338,13 @@ class BufferClient:
     ) -> dict[str, Any]:
         """Poll the assets query until the upload is ``ready`` or ``failed``.
 
-        Backoff follows the official guidance: wait 5s before the first
-        poll, double after each poll, capped at 60s. Transient polling
-        errors are retried until the deadline.
+        Quota-friendly backoff: the upload endpoint already long-waits up to
+        30s server-side (``Prefer: wait=30``), so the first poll happens only
+        after 15s, then 30s, then every 60s — a typical video needs 0-1 polls.
+        Transient polling errors are retried until the deadline.
         """
         deadline = time.monotonic() + timeout_s
-        delay = 5.0
+        delay = 15.0
         while True:
             if should_stop is not None and should_stop():
                 raise BufferAPIError("canceled while waiting for the video upload")
@@ -315,6 +400,7 @@ class BufferClient:
         service: str = "",
         mode: str = "now",
         due_at: str | None = None,
+        request_name: str = REQ_CREATE_POST,
     ) -> dict[str, Any]:
         """Create a video post; return the Buffer post (``id`` / ``dueAt``).
 
@@ -351,7 +437,9 @@ class BufferClient:
             post_input["mode"] = "addToQueue"
 
         try:
-            data = self.graphql(self.CREATE_POST_MUTATION, {"input": post_input})
+            data = self.graphql(
+                self.CREATE_POST_MUTATION, {"input": post_input}, name=request_name
+            )
         except BufferAPIError as exc:
             # "shareNow" isn't in the official mode examples — retry once
             # with the fully documented customScheduled + dueAt=now shape.
@@ -359,7 +447,11 @@ class BufferClient:
                 fallback = dict(post_input)
                 fallback["mode"] = "customScheduled"
                 fallback["dueAt"] = due_at or _now_iso()
-                data = self.graphql(self.CREATE_POST_MUTATION, {"input": fallback})
+                data = self.graphql(
+                    self.CREATE_POST_MUTATION,
+                    {"input": fallback},
+                    name=f"{request_name} (shareNow retry)",
+                )
             else:
                 raise
 

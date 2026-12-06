@@ -4,21 +4,27 @@
  * /auto-post — the Buffer publishing control room.
  *
  * One page to:
- *   - connect a Buffer API key (personal access key) and list the channels
- *     connected in the Buffer account (channels themselves are connected
- *     inside Buffer — publish.buffer.com → Channels);
+ *   - connect a Buffer API key and cache the account info: the "Refresh
+ *     from Buffer" button fetches organizations + channels ONCE and stores
+ *     them in MongoDB, so posting never re-fetches them (quota: a post
+ *     costs ~2 requests — upload + createPost — instead of ~10 before);
  *   - toggle auto posting on/off (takes effect immediately — the worker
  *     re-reads the config every few seconds);
- *   - set the interval between posts (default 1h) and the max number of
- *     posts running at the same time (default 1);
- *   - choose where each post goes: TikTok / Instagram / Facebook / random
- *     (random = the platform with the fewest posts so far);
- *   - set the global caption (with {{audio_name}} / {{video_url}}
- *     placeholders); every post is published DIRECTLY on the page
- *     (Buffer shareNow) — never scheduled for a later date;
+ *   - set the interval between posts and the max number of posts running
+ *     at the same time;
+ *   - choose where each post goes: "random" (the platform with the fewest
+ *     posts so far) or one of the cached channels ("TikTok - Coran TikTok");
+ *   - choose the caption policy: random (least-used caption of the whole
+ *     library) or a selected set of captions (least-used among those).
+ *     Managed on the /captions page; no caption = no post;
+ *   - watch the Buffer API quota: totals per day / per month + the
+ *     complete per-request log (name, datetime, status);
  *   - publish one video manually with per-run overrides;
  *   - watch everything live: next post countdown, worker heartbeat,
  *     recent post executions (same SSE stream as /executions, kind=post).
+ *
+ * Every post is published DIRECTLY on the page (Buffer shareNow) — never
+ * scheduled for a later date.
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -31,12 +37,16 @@ import { TriggerBadge } from "@/components/TriggerBadge";
 import { ManualPostModal } from "@/components/ManualPostModal";
 import { ExecutionLogsModal } from "@/components/ExecutionLogsModal";
 import { FormField } from "@/components/FormField";
-import { formatRelative } from "@/lib/format";
+import { CaptionPicker, type SelectedCaption } from "@/components/CaptionPicker";
+import { BufferUsagePanel } from "@/components/BufferUsagePanel";
+import { formatRelative, formatTimestamp } from "@/lib/format";
 import type {
   AutoPostStatus,
   ExecutionsPageData,
   ExecutionRunDoc,
 } from "@/lib/types";
+
+type ChannelOption = { id: string; label: string; service: string };
 
 type ChannelsResponse = {
   organizations?: {
@@ -48,22 +58,14 @@ type ChannelsResponse = {
       service: string;
       type: string;
       supported: boolean;
+      organization_id?: string;
     }[];
   }[];
-  supported?: string[];
+  fetched_at?: string | null;
   total_supported_channels?: number;
   warning?: string | null;
   error?: string;
 };
-
-// NOTE: posts always publish DIRECTLY (Buffer shareNow) — never queue /
-// draft / a later date. The post_mode field stays "now" for API compat.
-const PLATFORM_OPTIONS = [
-  { label: "Random — least-posted platform", value: "random" },
-  { label: "TikTok", value: "tiktok" },
-  { label: "Instagram", value: "instagram" },
-  { label: "Facebook", value: "facebook" },
-];
 
 export default function AutoPostPage() {
   const [config, setConfig] = useState<AutoPostStatus | null>(null);
@@ -71,17 +73,16 @@ export default function AutoPostPage() {
   const [intervalInput, setIntervalInput] = useState("60");
   const [concurrencyInput, setConcurrencyInput] = useState("1");
   const [platformInput, setPlatformInput] = useState("random");
-  // Posts always publish directly — the mode is fixed at "now" (shareNow).
-  const [modeInput] = useState("now");
-  const [captionInput, setCaptionInput] = useState("");
+  const [randomCaption, setRandomCaption] = useState(true);
+  const [selectedCaptions, setSelectedCaptions] = useState<SelectedCaption[]>([]);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [savingKey, setSavingKey] = useState(false);
   const [toggling, setToggling] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [keyFeedback, setKeyFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [channels, setChannels] = useState<ChannelsResponse | null>(null);
-  const [loadingChannels, setLoadingChannels] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [openLogsId, setOpenLogsId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -99,7 +100,10 @@ export default function AutoPostPage() {
         setIntervalInput(String(cfg.interval_minutes ?? 60));
         setConcurrencyInput(String(cfg.max_concurrent_posts ?? 1));
         setPlatformInput(String(cfg.platform_target ?? "random"));
-        setCaptionInput(String(cfg.caption ?? ""));
+        setRandomCaption(cfg.caption_mode !== "selected");
+        if (Array.isArray(cfg.selected_captions)) {
+          setSelectedCaptions(cfg.selected_captions);
+        }
       }
     } catch (e) {
       setLoadError(e instanceof Error ? e.message : "failed to load config");
@@ -110,6 +114,22 @@ export default function AutoPostPage() {
     loadConfig();
     const t = setInterval(loadConfig, 15_000);
     return () => clearInterval(t);
+  }, []);
+
+  // --- Cached channels (DB read only — zero quota) ----------------------------
+  const loadChannels = async () => {
+    try {
+      const res = await fetch("/api/auto-post/channels", { cache: "no-store" });
+      const data: ChannelsResponse = await res.json();
+      if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`);
+      setChannels(data);
+    } catch {
+      // keep whatever was loaded; the page still works
+    }
+  };
+
+  useEffect(() => {
+    loadChannels();
   }, []);
 
   // --- Live recent posts + scheduler state -------------------------------------
@@ -129,6 +149,19 @@ export default function AutoPostPage() {
   const queuedCount = autoPost?.queuedCount ?? config?.queued_count ?? 0;
   const unpostedCount = config?.unposted_count ?? 0;
 
+  // Channel options for the platform select: "TikTok - Coran TikTok".
+  const channelOptions: ChannelOption[] = (channels?.organizations ?? [])
+    .flatMap((org) => org.channels)
+    .filter((c) => c.supported)
+    .map((c) => ({
+      id: c.id,
+      label: `${platformLabel(c.service)} - ${c.name || c.id}`,
+      service: c.service,
+    }));
+
+  const selectedChannel = channelOptions.find((c) => c.id === platformInput);
+  const platformMissing = platformInput !== "random" && !selectedChannel;
+
   const markDirty = () => {
     dirty.current = true;
     setFeedback(null);
@@ -147,8 +180,9 @@ export default function AutoPostPage() {
           interval_minutes: parseInt(intervalInput, 10) || 60,
           max_concurrent_posts: parseInt(concurrencyInput, 10) || 1,
           platform_target: platformInput || "random",
-          post_mode: modeInput || "now",
-          caption: captionInput,
+          caption_mode: randomCaption ? "random" : "selected",
+          selected_caption_ids: randomCaption ? [] : selectedCaptions.map((c) => c._id),
+          post_mode: "now",
           ...extra,
         }),
       });
@@ -185,8 +219,9 @@ export default function AutoPostPage() {
           interval_minutes: config?.interval_minutes ?? 60,
           max_concurrent_posts: config?.max_concurrent_posts ?? 1,
           platform_target: config?.platform_target ?? "random",
-          post_mode: config?.post_mode ?? "now",
-          caption: config?.caption ?? "",
+          caption_mode: config?.caption_mode ?? "random",
+          selected_caption_ids: config?.selected_caption_ids ?? [],
+          post_mode: "now",
         }),
       });
       const data = await res.json();
@@ -199,7 +234,8 @@ export default function AutoPostPage() {
       setIntervalInput(String(data.interval_minutes ?? 60));
       setConcurrencyInput(String(data.max_concurrent_posts ?? 1));
       setPlatformInput(String(data.platform_target ?? "random"));
-      setCaptionInput(String(data.caption ?? ""));
+      setRandomCaption(data.caption_mode !== "selected");
+      setSelectedCaptions(Array.isArray(data.selected_captions) ? data.selected_captions : []);
       setFeedback({ ok: true, text: data?.message ?? "saved" });
     } catch (e) {
       setFeedback({ ok: false, text: e instanceof Error ? e.message : "network error" });
@@ -226,8 +262,9 @@ export default function AutoPostPage() {
           interval_minutes: config?.interval_minutes ?? 60,
           max_concurrent_posts: config?.max_concurrent_posts ?? 1,
           platform_target: config?.platform_target ?? "random",
-          post_mode: config?.post_mode ?? "now",
-          caption: config?.caption ?? "",
+          caption_mode: config?.caption_mode ?? "random",
+          selected_caption_ids: config?.selected_caption_ids ?? [],
+          post_mode: "now",
           buffer_api_key: key,
         }),
       });
@@ -238,8 +275,10 @@ export default function AutoPostPage() {
       }
       setConfig(data);
       setApiKeyInput("");
-      setChannels(null);
-      setKeyFeedback({ ok: true, text: "API key saved — click “Test connection” to verify it" });
+      setKeyFeedback({
+        ok: true,
+        text: "API key saved — click “Refresh from Buffer” to cache your channels",
+      });
     } catch (e) {
       setKeyFeedback({ ok: false, text: e instanceof Error ? e.message : "network error" });
     } finally {
@@ -247,27 +286,28 @@ export default function AutoPostPage() {
     }
   }
 
-  async function testConnection() {
-    setLoadingChannels(true);
+  // --- Refresh account info from Buffer (spends 1-2 requests, ON PURPOSE) -----------
+  async function refreshFromBuffer() {
+    setRefreshing(true);
     setKeyFeedback(null);
     try {
-      const res = await fetch("/api/auto-post/channels", { cache: "no-store" });
-      const data: ChannelsResponse = await res.json();
-      setChannels(data);
+      const res = await fetch("/api/auto-post/channels/refresh", { method: "POST" });
+      const data: ChannelsResponse & { message?: string; request_count?: number } =
+        await res.json();
       if (!res.ok) {
         setKeyFeedback({ ok: false, text: data?.error ?? `HTTP ${res.status}` });
         return;
       }
-      const n = data.total_supported_channels ?? 0;
+      await loadChannels();
       setKeyFeedback(
-        n > 0
-          ? { ok: true, text: `Connection OK — ${n} publishable channel(s) found` }
-          : { ok: false, text: data?.warning ?? "No supported channel connected in Buffer" },
+        data?.message
+          ? { ok: data.total_supported_channels ? data.total_supported_channels > 0 : true, text: data.message }
+          : { ok: true, text: "channels refreshed" },
       );
     } catch (e) {
       setKeyFeedback({ ok: false, text: e instanceof Error ? e.message : "network error" });
     } finally {
-      setLoadingChannels(false);
+      setRefreshing(false);
     }
   }
 
@@ -282,7 +322,7 @@ export default function AutoPostPage() {
       <PageHeader
         eyebrow="PUBLISHING"
         title="Auto Post"
-        meta="Automatic social publishing via Buffer — the worker picks an unposted video and posts it to TikTok / Instagram / Facebook for you."
+        meta="Automatic social publishing via Buffer — the worker picks an unposted video and a caption, then posts to TikTok / Instagram / Facebook for you."
         actions={
           <div className="flex items-center gap-4 flex-wrap">
             {nextPostChip && (
@@ -344,9 +384,9 @@ export default function AutoPostPage() {
           </div>
         </section>
 
-        {/* Buffer connection */}
+        {/* Buffer connection + cached channels */}
         <section>
-          <div className="hairline-b pb-3 mb-8 flex items-baseline justify-between">
+          <div className="hairline-b pb-3 mb-8 flex items-baseline justify-between gap-4 flex-wrap">
             <div className="eyebrow">BUFFER CONNECTION</div>
             <span className="text-2xs text-mute">
               create the key at publish.buffer.com → Settings → API
@@ -375,12 +415,18 @@ export default function AutoPostPage() {
                 disabled={savingKey}
               />
             </FormField>
-            <div className="flex items-end gap-3 pb-6">
+            <div className="flex items-end gap-3 pb-6 flex-wrap">
               <button type="button" className="btn-primary" onClick={saveKey} disabled={savingKey || !apiKeyInput.trim()}>
                 {savingKey ? "Saving…" : "Save key"}
               </button>
-              <button type="button" className="btn-ghost" onClick={testConnection} disabled={loadingChannels}>
-                {loadingChannels ? "Testing…" : "Test connection"}
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={refreshFromBuffer}
+                disabled={refreshing}
+                title="Fetch organizations + channels from Buffer once and cache them in the database (~2 API requests)"
+              >
+                {refreshing ? "Refreshing…" : "⟳ Refresh from Buffer"}
               </button>
               {keyFeedback && (
                 <span
@@ -393,51 +439,59 @@ export default function AutoPostPage() {
             </div>
           </div>
 
-          {channels && (
-            <div className="mb-4">
-              <div className="eyebrow mb-3">CONNECTED CHANNELS (IN BUFFER)</div>
-              {channels.organizations?.length ? (
-                <div className="space-y-4">
-                  {channels.organizations.map((org) => (
-                    <div key={org.id} className="hairline-t pt-3">
-                      <div className="text-xs text-mute num mb-2">{org.name || org.id}</div>
-                      {org.channels.length === 0 ? (
-                        <p className="text-sm text-mute italic">no channel in this organization</p>
-                      ) : (
-                        <ul className="flex flex-wrap gap-2">
-                          {org.channels.map((c) => (
-                            <li
-                              key={c.id}
-                              className={`hairline-all px-3 py-1.5 text-xs font-mono ${
-                                c.supported ? "text-ink" : "text-mute"
-                              }`}
-                              title={
-                                c.supported
-                                  ? `auto-post can publish here (${c.service}${c.type ? " · " + c.type : ""})`
-                                  : `${c.service} is not supported by auto-post (TikTok / Instagram / Facebook only)`
-                              }
-                            >
-                              {c.name || c.id} · {c.service}
-                              {!c.supported && <span className="text-mute/70"> (unsupported)</span>}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-sm text-mute italic">
-                  No organization with channels — connect a channel in Buffer first.
-                </p>
+          {/* Cached channels */}
+          <div className="mb-4">
+            <div className="eyebrow mb-3 flex items-baseline justify-between gap-4 flex-wrap">
+              <span>CACHED CHANNELS</span>
+              {channels?.fetched_at && (
+                <span className="text-2xs text-mute font-mono" title={formatTimestamp(channels.fetched_at)}>
+                  cached {formatRelative(channels.fetched_at)} · reading this list costs 0 request
+                </span>
               )}
-              <p className="text-2xs text-mute mt-4">
-                Channels are connected inside Buffer (publish.buffer.com → Channels) — the API
-                key can only list them. TikTok / Instagram / Facebook channels are publishable
-                by auto-post.
-              </p>
             </div>
-          )}
+            {channels?.organizations?.length ? (
+              <div className="space-y-4">
+                {channels.organizations.map((org) => (
+                  <div key={org.id} className="hairline-t pt-3">
+                    <div className="text-xs text-mute num mb-2">{org.name || org.id}</div>
+                    {org.channels.length === 0 ? (
+                      <p className="text-sm text-mute italic">no channel in this organization</p>
+                    ) : (
+                      <ul className="flex flex-wrap gap-2">
+                        {org.channels.map((c) => (
+                          <li
+                            key={c.id}
+                            className={`hairline-all px-3 py-1.5 text-xs font-mono ${
+                              c.supported ? "text-ink" : "text-mute"
+                            }`}
+                            title={
+                              c.supported
+                                ? `auto-post can publish here (${c.service}${c.type ? " · " + c.type : ""})`
+                                : `${c.service} is not supported by auto-post (TikTok / Instagram / Facebook only)`
+                            }
+                          >
+                            {platformLabel(c.service)} - {c.name || c.id}
+                            {!c.supported && <span className="text-mute/70"> (unsupported)</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-sm text-mute italic">
+                Nothing cached yet — click “Refresh from Buffer”. Account info is fetched
+                once and stored in the database, so every post spends its quota on
+                publishing instead of re-reading ids.
+              </p>
+            )}
+            <p className="text-2xs text-mute mt-4">
+              Channels are connected inside Buffer (publish.buffer.com → Channels) — the API
+              key can only list them. Click “Refresh from Buffer” after connecting a new
+              channel or changing your Buffer account.
+            </p>
+          </div>
         </section>
 
         {/* Settings form */}
@@ -472,18 +526,33 @@ export default function AutoPostPage() {
                 }}
               />
             </FormField>
-            <FormField label="Platform" hint="random = the platform with the fewest posts so far">
+            <FormField
+              label="Platform"
+              hint={
+                platformMissing
+                  ? "the saved channel is no longer cached — refresh from Buffer or pick another"
+                  : "random = the platform with the fewest posts so far"
+              }
+            >
               <select
-                className="field-input"
+                className={`field-input ${platformMissing ? "field-input-error" : ""}`}
                 value={platformInput}
                 onChange={(e) => {
                   markDirty();
                   setPlatformInput(e.target.value);
                 }}
               >
-                {PLATFORM_OPTIONS.map((o) => (
-                  <option key={o.value} value={o.value}>{o.label}</option>
+                <option value="random">Random — least-posted platform</option>
+                {channelOptions.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
                 ))}
+                {platformMissing && (
+                  <option value={platformInput}>
+                    ⚠ unknown channel — refresh from Buffer
+                  </option>
+                )}
               </select>
             </FormField>
             <FormField label="Publishing" hint="every post is published directly on the page — never scheduled">
@@ -494,23 +563,65 @@ export default function AutoPostPage() {
             </FormField>
           </div>
 
-          <FormField
-            label="Global caption"
-            hint="used by every scheduled post · placeholders: {{audio_name}} {{video_url}} · “Post now” can override it per run"
-          >
-            <textarea
-              className="field-input min-h-[88px] resize-y"
-              placeholder="e.g. {{audio_name}} — coran, sourate… (hashtags, emojis…)"
-              value={captionInput}
-              onChange={(e) => {
-                markDirty();
-                setCaptionInput(e.target.value);
-              }}
-              maxLength={2200}
-            />
-          </FormField>
+          {/* Caption policy */}
+          <div className="hairline-t pt-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4">
+              <div>
+                <div className="eyebrow mb-3">RANDOM CAPTION (LEAST-USED FIRST)</div>
+                <Toggle
+                  on={randomCaption}
+                  onToggle={(next) => {
+                    markDirty();
+                    setRandomCaption(next);
+                  }}
+                />
+                <p className="text-2xs text-mute mt-3">
+                  ON = every post takes the caption with the fewest usages from the
+                  whole library. OFF = post only with the captions you pick →
+                </p>
+                <p className="text-2xs text-mute mt-2">
+                  managed on the{" "}
+                  <Link href="/captions" className="quiet-link">
+                    /captions
+                  </Link>{" "}
+                  page · {config?.captions_count ?? 0} caption(s) in the library
+                </p>
+              </div>
+              <div>
+                {!randomCaption ? (
+                  <>
+                    <div className="eyebrow mb-3">CAPTIONS TO USE (LEAST-USED FIRST)</div>
+                    <CaptionPicker
+                      selected={selectedCaptions}
+                      onChange={(next) => {
+                        markDirty();
+                        setSelectedCaptions(next);
+                      }}
+                    />
+                    <p className="text-2xs text-mute mt-3">
+                      one caption = always that one · several = the least-used of them.
+                      No caption selected = the worker stops and posts nothing.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="eyebrow mb-3">CAPTIONS TO USE</div>
+                    <p className="text-sm text-mute italic">
+                      disable random caption to pick specific captions.
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
+            {(config?.captions_count ?? 0) === 0 && (
+              <p className="text-2xs text-warn font-mono mt-4">
+                ⚠ the caption library is empty — every post will fail until you create
+                at least one caption on the /captions page (no caption = no post).
+              </p>
+            )}
+          </div>
 
-          <div className="flex items-center gap-4 hairline-t pt-6 mt-4 flex-wrap">
+          <div className="flex items-center gap-4 hairline-t pt-6 mt-6 flex-wrap">
             <button type="button" className="btn-primary" onClick={() => save()} disabled={saving || toggling}>
               {saving ? "Saving…" : "Save configuration"}
             </button>
@@ -524,6 +635,9 @@ export default function AutoPostPage() {
             )}
           </div>
         </section>
+
+        {/* Buffer API usage + request log */}
+        <BufferUsagePanel />
 
         {/* Recent posts */}
         <section>
@@ -556,7 +670,7 @@ export default function AutoPostPage() {
                       <TriggerBadge trigger={run.trigger} />
                     </div>
                     <div className="col-span-2 num text-2xs text-mute truncate" title={run.posted_in ?? undefined}>
-                      {run.posted_platform || run.posted_in || "—"}
+                      {run.posted_in || run.posted_platform || "—"}
                     </div>
                     <div className="col-span-1 num text-2xs text-mute text-right">
                       {formatRelative(run.created_at)}
@@ -572,11 +686,12 @@ export default function AutoPostPage() {
         <section className="hairline-t pt-8">
           <div className="eyebrow mb-4">HOW IT WORKS</div>
           <ol className="text-sm text-mute space-y-2 list-decimal list-inside max-w-3xl">
-            <li>Connect your TikTok / Instagram / Facebook channels in Buffer, create an API key (publish.buffer.com → Settings → API) and paste it above.</li>
+            <li>Paste your Buffer API key and click “Refresh from Buffer” — organizations and channels are fetched once and cached in the database (this costs 1-2 API requests, one time).</li>
+            <li>Create captions on the /captions page. Each post picks the least-used caption (from the whole library, or from the ones you select in the settings).</li>
             <li>When auto post is ON and the countdown reaches zero, the worker queues a post with the settings above.</li>
-            <li>Each post picks a random video output that is not yet posted and not flagged bad — atomically, so parallel posts never pick the same video — uploads it to Buffer and creates the post on the selected platform.</li>
-            <li>“Random” sends each post to the platform with the fewest posts so far, so content spreads evenly.</li>
-            <li>Every post is an execution: click it to watch its logs live. The video is then marked as posted (posted_in) on the /outputs page.</li>
+            <li>Each post picks a random video output that is not yet posted and not flagged bad — atomically, so parallel posts never pick the same video — uploads it to Buffer and creates the post on the selected platform. This spends ~2 requests (upload + createPost); account info comes from the cache.</li>
+            <li>Every Buffer request is logged (name, datetime, status) and counted per day / per month in the API usage section above.</li>
+            <li>The video is then marked as posted on the /outputs page with the channel it went to (“TikTok - account name”).</li>
           </ol>
         </section>
       </div>
@@ -593,6 +708,7 @@ export default function AutoPostPage() {
         open={manualOpen}
         onClose={() => setManualOpen(false)}
         config={config}
+        channels={channelOptions}
         onTriggered={(executionId) => {
           setManualOpen(false);
           setOpenLogsId(executionId);
@@ -600,4 +716,14 @@ export default function AutoPostPage() {
       />
     </>
   );
+}
+
+/** Pretty platform name ("tiktok" → "TikTok"). */
+function platformLabel(service: string): string {
+  const names: Record<string, string> = {
+    tiktok: "TikTok",
+    instagram: "Instagram",
+    facebook: "Facebook",
+  };
+  return names[(service || "").toLowerCase()] ?? service;
 }

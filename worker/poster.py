@@ -9,7 +9,7 @@ Control flow (mirrors the production scheduler)
 ------------------------------------------------
 1. The webapp (``/auto-post`` page) writes the settings to the
    ``autopost_config`` collection: enabled toggle, interval (minutes), max
-   concurrent posts, platform target, caption, post mode, Buffer API key.
+   concurrent posts, platform target, caption policy, Buffer API key.
 2. Manual posts are inserted by the webapp (``POST /api/auto-post/run-now``)
    as execution documents with ``kind: "post"`` and status ``queued``.
 3. This worker (one tick per scheduler poll):
@@ -18,30 +18,57 @@ Control flow (mirrors the production scheduler)
      advances ``next_post_at`` by the interval;
    * claims queued posts atomically and runs up to ``max_concurrent_posts``
      in parallel (lightweight HTTP work — threads, not subprocesses);
-   * each run: resolves the platform → channel → claims a random **unposted,
-     non-bad** video (atomic ``findOneAndUpdate`` so concurrent runs can
-     never pick the same video) → uploads it to Buffer by URL → creates the
-     post → marks the video as posted.
+   * each run: resolves the target from the CACHED Buffer account info →
+     claims a random **unposted, non-bad** video (atomic ``findOneAndUpdate``
+     so concurrent runs can never pick the same video) → picks a caption
+     (least-used) from the caption library → uploads the video to Buffer by
+     URL → creates the post → marks the video as posted.
+
+Quota-friendly design (Buffer free plan = ~1000 requests / 30 days)
+--------------------------------------------------------------------
+Account info (organizations, channels, ids) is fetched from Buffer ONCE by
+the webapp's "Refresh from Buffer" button and cached in MongoDB
+(``buffer_account``); this worker reads the cache and NEVER calls the
+organizations / channels queries. Every Buffer request the worker makes is
+recorded in ``buffer_request_logs`` (name, status, datetime). A typical
+post therefore costs exactly 2 requests (upload + createPost), plus an
+occasional asset-status poll for slow videos.
 
 Collections
 -----------
-``autopost_config``   – single doc (``_id: "global"``): settings + next_post_at
-                        + heartbeat / last auto post bookkeeping.
-``executions``        – post runs are docs with ``kind: "post"`` (pipeline
-                        runs have no ``kind`` field).
-``execution_logs``    – same live-log mechanism as pipeline runs.
-``execution_slices``  – claimed via ``post_claim``; on success the slice is
-                        marked ``posted_in`` (+ ``posted_platform``,
-                        ``buffer_post_id``, ``posted_at``).
+``autopost_config``     – single doc (``_id: "global"``): settings + next_post_at
+                          + heartbeat / last auto post bookkeeping.
+``executions``          – post runs are docs with ``kind: "post"`` (pipeline
+                          runs have no ``kind`` field).
+``execution_logs``      – same live-log mechanism as pipeline runs.
+``execution_slices``    – claimed via ``post_claim``; on success the slice is
+                          marked ``posted_in`` (format "Platform - Account"),
+                          ``posted_platform``, ``buffer_post_id``,
+                          ``posted_at``.
+``buffer_account``      – cached Buffer organizations + channels (written by
+                          the webapp Refresh button — the worker only reads).
+``buffer_request_logs`` – one doc per Buffer API request (quota audit).
+``captions``            – the caption library (unique name + text + usage).
 
 Platform selection
 ------------------
 ``platform_target`` picks where each post goes:
-  * ``tiktok`` / ``instagram`` / ``facebook`` — every post goes there;
-  * ``random`` — each post goes to the platform (among the connected
-    channels) with the **fewest posts so far**, so content spreads evenly.
+  * ``random`` — each post goes to the platform (among the cached, supported
+    channels) with the **fewest posts so far**, so content spreads evenly;
+  * a Buffer channel id — every post goes to that exact channel ("TikTok -
+    Coran TikTok" in the UI). Channel ids are validated against the cache.
 Channels themselves are connected inside Buffer (publish.buffer.com) —
 the personal API key can only list them, not connect them.
+
+Caption selection
+------------------
+``caption_mode``:
+  * ``random`` (default) — every post uses the caption with the fewest usages
+    so far (ties broken randomly), spreading captions evenly;
+  * ``selected`` — same least-used rule but restricted to the captions in
+    ``selected_caption_ids``. A manual run may override the caption text.
+  There is NO built-in default caption anymore: when no caption is
+  available the post STOPS and nothing is published.
 """
 
 from __future__ import annotations
@@ -68,33 +95,32 @@ CONFIG_ID = "global"
 POST_KIND = "post"
 
 SUPPORTED_PLATFORMS = ("tiktok", "instagram", "facebook")
-PLATFORM_TARGETS = ("random",) + SUPPORTED_PLATFORMS
 POST_MODES = ("now", "queue", "draft")
+CAPTION_MODES = ("random", "selected")
+
+# Display names used for "Platform - Account" labels (posted_in, request
+# log names, execution records).
+PLATFORM_DISPLAY_NAMES = {
+    "tiktok": "TikTok",
+    "instagram": "Instagram",
+    "facebook": "Facebook",
+}
 
 MAX_LOG_LINES = 5000
 MAX_LINE_CHARS = 4000
 SAMPLE_CANDIDATES = 10          # how many random candidates to pre-draw
 DEFAULT_MAX_POST_SECONDS = 900  # hard cap per post execution (15 min)
 WATCHDOG_STALE_SECONDS = 180    # running post without a live handle → failed
-CHANNELS_CACHE_TTL = 300.0      # seconds to remember the Buffer channel list
 MAX_CAPTION_CHARS = 2200        # keep captions within platform limits
-
-# Used when neither the manual run nor the config defines a caption, so a
-# published Quran video always carries a fitting caption (validated against
-# the live Buffer API during the end-to-end post test).
-DEFAULT_CAPTION = (
-    "Take a moment to listen — the Quran is a reminder for every heart 🤲\n"
-    "Share it with someone who needs it today.\n\n"
-    "#quran #quranrecitation #islam #muslim #islamicreminder #quranvibes"
-)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "_id": CONFIG_ID,
     "enabled": False,
     "interval_minutes": 60,          # same default as auto-run (1h)
     "max_concurrent_posts": 1,      # user requirement: 1 by default
-    "platform_target": "random",
-    "caption": "",
+    "platform_target": "random",      # "random" or a cached Buffer channel id
+    "caption_mode": "random",          # random (least-used) | selected captions
+    "selected_caption_ids": [],        # caption ids used when caption_mode=selected
     "post_mode": "now",
     "buffer_api_key": "",            # falls back to env BUFFER_API_KEY
     "next_post_at": None,
@@ -138,6 +164,10 @@ class _NoVideoAvailable(Exception):
     """No eligible (unposted, non-bad) video left to post."""
 
 
+class _NoCaptionAvailable(Exception):
+    """No caption available in the library (posting must stop)."""
+
+
 # --- Post handle ---------------------------------------------------------------
 
 class PostHandle:
@@ -174,12 +204,14 @@ class AutoPostWorker:
         self.executions = db["executions"]
         self.logs = db["execution_logs"]
         self.slices = db["execution_slices"]
+        self.captions = db["captions"]
+        self.buffer_account = db["buffer_account"]
+        self.request_logs = db["buffer_request_logs"]
         self.max_post_seconds = max_post_seconds or int(
             os.environ.get("QVG_WORKER_MAX_POST_SECONDS") or DEFAULT_MAX_POST_SECONDS
         )
         self.worker_id = f"{os.uname().nodename}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
         self._handles: dict[str, PostHandle] = {}
-        self._channels_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
 
     # --- Public API -----------------------------------------------------------
 
@@ -255,12 +287,37 @@ class AutoPostWorker:
             self.config.update_one({"_id": CONFIG_ID}, {"$set": missing})
             doc.update(missing)
         # Sanitize enum-ish fields (forward compatibility).
-        if doc.get("platform_target") not in PLATFORM_TARGETS:
-            self.config.update_one({"_id": CONFIG_ID}, {"$set": {"platform_target": "random"}})
-            doc["platform_target"] = "random"
+        # platform_target: "random" or any channel id from the cached Buffer
+        # account (validated at post time against the cache). A legacy
+        # platform name saved by the old UI ("tiktok"…) can no longer
+        # resolve to a channel id — normalize it to "random" (same intent:
+        # the least-posted platform) so auto-post keeps working after the
+        # upgrade instead of failing every run.
+        target = str(doc.get("platform_target") or "random").strip() or "random"
+        if target in SUPPORTED_PLATFORMS:
+            log.warning(
+                "legacy platform_target %r normalized to 'random' "
+                "(pick a specific channel after Refresh)", target,
+            )
+            target = "random"
+        if doc.get("platform_target") != target:
+            self.config.update_one({"_id": CONFIG_ID}, {"$set": {"platform_target": target}})
+            doc["platform_target"] = target
         if doc.get("post_mode") not in POST_MODES:
             self.config.update_one({"_id": CONFIG_ID}, {"$set": {"post_mode": "now"}})
             doc["post_mode"] = "now"
+        if doc.get("caption_mode") not in CAPTION_MODES:
+            self.config.update_one(
+                {"_id": CONFIG_ID},
+                {"$set": {"caption_mode": "random", "selected_caption_ids": []}},
+            )
+            doc["caption_mode"] = "random"
+            doc["selected_caption_ids"] = []
+        if not isinstance(doc.get("selected_caption_ids"), list):
+            self.config.update_one(
+                {"_id": CONFIG_ID}, {"$set": {"selected_caption_ids": []}}
+            )
+            doc["selected_caption_ids"] = []
         # Direct publishing only: queue/draft were removed from the UI, so
         # any legacy value still stored in the DB is normalized to "now" —
         # every post must go live on the page immediately (shareNow).
@@ -305,7 +362,7 @@ class AutoPostWorker:
             trigger="auto",
             params={
                 "platform": cfg.get("platform_target") or "random",
-                "caption": cfg.get("caption") or "",
+                "caption": "",  # caption policy is resolved at post time
                 "post_mode": cfg.get("post_mode") or "now",
             },
         )
@@ -331,9 +388,9 @@ class AutoPostWorker:
 
     def _queue_execution(self, *, trigger: str, params: dict[str, Any]) -> dict:
         """Insert a queued post execution doc + its (empty) log doc."""
-        platform = params.get("platform") or "random"
-        if platform not in PLATFORM_TARGETS:
-            platform = "random"
+        # platform: "random" or a Buffer channel id (validated at post time
+        # against the cached account info).
+        platform = str(params.get("platform") or "random").strip() or "random"
         mode = params.get("post_mode") or "now"
         if mode not in POST_MODES:
             mode = "now"
@@ -412,6 +469,14 @@ class AutoPostWorker:
                 self._finalize(handle, status="skipped",
                                error="no unposted video available")
                 return
+            except _NoCaptionAvailable as exc:
+                # No caption = no post. The user explicitly wants NOTHING
+                # published without a caption from the library.
+                self._append_logs(execution_id, [
+                    f"{ts()}  [worker] ✗ {exc}",
+                ])
+                self._finalize(handle, status="failed", error=str(exc))
+                return
             self._finalize(handle, status="success")
         except _PostCanceled:
             # Release the claim BEFORE the final status lands, so the video
@@ -448,10 +513,12 @@ class AutoPostWorker:
             raise BufferAPIError(
                 "no Buffer API key configured — paste one in Auto Post → Buffer connection"
             )
-        client = BufferClient(api_key)
+        # Every Buffer request made by this client is recorded in the
+        # buffer_request_logs collection (quota audit trail).
+        client = BufferClient(api_key, on_request=self._log_buffer_request)
         self._append_logs(execution_id, [
             f"{ts()}  [worker] starting post execution",
-            f"{ts()}  [worker] target platform: {params.get('platform') or 'random'}"
+            f"{ts()}  [worker] target: {params.get('platform') or 'random'}"
             f" · mode: {params.get('post_mode') or 'now'}",
         ])
         self.executions.update_one(
@@ -459,47 +526,44 @@ class AutoPostWorker:
             {"$set": {"status": "running", "started_at": utcnow(), "heartbeat_at": utcnow()}},
         )
 
-        # 2. Organizations / channels.
-        orgs = client.get_organizations()
-        if not orgs:
-            raise BufferAPIError(
-                "this Buffer key sees no organization — connect a channel in Buffer first"
-            )
-        org = orgs[0]
-        channels = self._channels_for(client, org["id"])
+        # 2. Cached Buffer account info (organizations + channels) — read
+        #    from MongoDB, ZERO Buffer API requests. The webapp's "Refresh
+        #    from Buffer" button keeps this cache up to date.
+        account = self._cached_account()
+        channels = [c for c in account["channels"] if c.get("supported")]
         handle.check_alive()
-        if not channels:
-            raise BufferAPIError(
-                "no channels connected in Buffer — connect TikTok/Instagram/Facebook "
-                "in publish.buffer.com → Channels first"
-            )
-        services = {str(c.get("service") or "").lower() for c in channels}
-        supported = [p for p in SUPPORTED_PLATFORMS if p in services]
-        if not supported:
-            raise BufferAPIError(
-                "none of the connected Buffer channels is TikTok / Instagram / Facebook "
-                f"(found: {', '.join(sorted(services)) or 'none'})"
-            )
 
-        # 3. Platform choice.
-        platform = params.get("platform") or "random"
-        if platform == "random":
-            counts = {p: self.slices.count_documents({"posted_platform": p}) for p in supported}
-            platform = min(supported, key=lambda p: (counts[p], random.random()))
+        # 3. Channel choice.
+        #    * "random" → the platform with the fewest posted videos so far,
+        #      then the least-used channel of that platform;
+        #    * a channel id → that exact channel.
+        target = str(params.get("platform") or "random")
+        if target == "random":
+            services = sorted({str(c.get("service") or "").lower() for c in channels})
+            if not services:
+                raise BufferAPIError(
+                    "no supported channel (TikTok / Instagram / Facebook) in the cached "
+                    "Buffer account — connect one in Buffer, then click Refresh in the "
+                    "Auto Post settings"
+                )
+            counts = {p: self.slices.count_documents({"posted_platform": p}) for p in services}
+            platform = min(services, key=lambda p: (counts[p], random.random()))
             self._append_logs(execution_id, [
                 f"{ts()}  [worker] random → least-posted platform: {platform} "
-                f"({', '.join(f'{p}={counts[p]}' for p in supported)})",
+                f"({', '.join(f'{p}={counts[p]}' for p in services)})",
             ])
-        elif platform not in services:
-            raise BufferAPIError(
-                f"no Buffer channel connected for '{platform}' "
-                f"(connected: {', '.join(sorted(services))})"
-            )
-        handle.check_alive()
-
-        # 4. Channel choice (least-used channel of that platform).
-        platform_channels = [c for c in channels
-                             if str(c.get("service") or "").lower() == platform]
+            platform_channels = [c for c in channels
+                                 if str(c.get("service") or "").lower() == platform]
+        else:
+            channel = next((c for c in channels if str(c.get("id")) == target), None)
+            if channel is None:
+                raise BufferAPIError(
+                    f"the configured channel '{target}' is not in the cached Buffer "
+                    "account — click Refresh from Buffer in the Auto Post settings "
+                    "(the channel may have been disconnected or the cache is stale)"
+                )
+            platform = str(channel.get("service") or "").lower()
+            platform_channels = [channel]
         channel = min(
             platform_channels,
             key=lambda c: (
@@ -507,10 +571,22 @@ class AutoPostWorker:
                 random.random(),
             ),
         )
+        platform = str(channel.get("service") or "").lower()
+        platform_display = PLATFORM_DISPLAY_NAMES.get(platform, platform or "?")
         channel_name = str(channel.get("name") or platform)
+        posted_label = f"{platform_display} - {channel_name}"
         self._append_logs(execution_id, [
-            f"{ts()}  [worker] channel: {channel_name} ({platform}, id {channel['id']})",
+            f"{ts()}  [worker] channel: {posted_label} (id {channel['id']})",
         ])
+
+        # 4. Caption availability — checked BEFORE claiming a video so a
+        #    missing caption stops the post without touching any video.
+        #    There is no default caption anymore: no caption → no post.
+        override_caption = str(params.get("caption") or "").strip()
+        caption_doc: dict[str, Any] | None = None
+        if not override_caption:
+            if not self._caption_candidates(cfg):
+                raise _NoCaptionAvailable(self._no_caption_error(cfg))
 
         # 5. Claim a random unposted, non-bad video — atomic findOneAndUpdate
         #    so concurrent executions can never take the same video.
@@ -527,23 +603,35 @@ class AutoPostWorker:
             {"_id": oid}, {"$set": {"total_slices": 1}},
         )
 
-        # 6. Caption (manual override → config global; placeholders resolved).
-        #    An empty caption everywhere falls back to DEFAULT_CAPTION so the
-        #    published video always carries a fitting Quran caption.
-        caption = self._resolve_caption(
-            str(params.get("caption") or "").strip() or str(cfg.get("caption") or ""),
-            slice_doc,
-        ) or DEFAULT_CAPTION
-        if caption:
-            self._append_logs(execution_id, [f"{ts()}  [worker] caption: {caption[:160]}"])
+        # 6. Caption (manual override wins; else least-used caption from the
+        #    library — random across all captions or across the selected
+        #    ones). Placeholders are resolved against the claimed video.
+        if override_caption:
+            caption = self._resolve_caption(override_caption, slice_doc)
+        else:
+            caption_doc = self._pick_caption(cfg)
+            caption = self._resolve_caption(str(caption_doc.get("text") or ""), slice_doc)
+        if not caption.strip():
+            raise _NoCaptionAvailable(
+                "the picked caption resolved to an empty text — fix it on the /captions page"
+            )
+        self._append_logs(execution_id, [
+            f"{ts()}  [worker] caption: {caption[:160]}",
+        ])
 
-        # 7. Upload the video to Buffer by URL, wait until ready.
+        # 7. Upload the video to Buffer by URL, wait until ready. The upload
+        #    endpoint long-waits up to 30s server-side, so most videos need
+        #    no status poll at all.
         handle.check_alive()
         self._append_logs(execution_id, [
             f"{ts()}  [worker] uploading video to Buffer by URL…",
         ])
+        organization_id = str(channel.get("organization_id")
+                              or (account["organizations"] or [{}])[0].get("id") or "")
+        if not organization_id:
+            raise BufferAPIError("cached Buffer account has no organization id — click Refresh")
         asset = client.upload_video_from_url(
-            url=video_url, name=f"qvg-{slice_doc['_id']}.mp4", organization_id=org["id"]
+            url=video_url, name=f"qvg-{slice_doc['_id']}.mp4", organization_id=organization_id
         )
         asset_id = asset["id"]
         if asset.get("status") != "ready":
@@ -551,7 +639,7 @@ class AutoPostWorker:
                 f"{ts()}  [worker] asset {asset_id} processing — waiting for Buffer…",
             ])
             client.wait_asset_ready(
-                organization_id=org["id"],
+                organization_id=organization_id,
                 asset_id=asset_id,
                 timeout_s=min(self.max_post_seconds, 300.0),
                 should_stop=handle.stop.is_set,
@@ -573,6 +661,7 @@ class AutoPostWorker:
             video_asset_id=asset_id,
             service=str(channel.get("service") or ""),
             mode=params.get("post_mode") or cfg.get("post_mode") or "now",
+            request_name=f"Create post on {posted_label}",
         )
         post_id = str(post.get("id") or "")
         due_at = str(post.get("dueAt") or "")
@@ -581,12 +670,13 @@ class AutoPostWorker:
             + (f", due {due_at}" if due_at else "") + ")",
         ])
 
-        # 9. Mark the video as used/posted.
+        # 9. Mark the video as posted ("Platform - Account") and count the
+        #    caption usage so the least-used picker keeps rotating.
         now = utcnow()
         self.slices.update_one(
             {"_id": slice_doc["_id"]},
             {"$set": {
-                "posted_in": channel_name,
+                "posted_in": posted_label,
                 "posted_platform": platform,
                 "buffer_post_id": post_id,
                 "buffer_channel_id": channel["id"],
@@ -595,23 +685,105 @@ class AutoPostWorker:
             }, "$unset": {"post_claim": ""}},
         )
         handle.claimed_slice_id = None
+        if caption_doc is not None:
+            self.captions.update_one(
+                {"_id": caption_doc["_id"]},
+                {"$inc": {"usage_count": 1}, "$set": {"last_used_at": now}},
+            )
         self.executions.update_one(
             {"_id": oid},
             {"$set": {"success_count": 1, "posted_platform": platform,
-                      "posted_in": channel_name, "buffer_post_id": post_id}},
+                      "posted_in": posted_label, "buffer_post_id": post_id}},
         )
-        log.info("post %s published: %s on %s", handle.label, post_id, platform)
+        log.info("post %s published: %s on %s", handle.label, post_id, posted_label)
 
     # --- Buffer helpers ---------------------------------------------------------------
 
-    def _channels_for(self, client: BufferClient, organization_id: str) -> list[dict[str, Any]]:
-        """Channel list with a short cache (the list is read on every post)."""
-        cached_at, cached = self._channels_cache
-        if cached and time.monotonic() - cached_at < CHANNELS_CACHE_TTL:
-            return cached
-        channels = client.get_channels(organization_id)
-        self._channels_cache = (time.monotonic(), channels)
-        return channels
+    # --- Buffer account cache / request logging / captions -------------------------
+
+    def _cached_account(self) -> dict[str, Any]:
+        """Organizations + channels cached in MongoDB by the webapp Refresh.
+
+        Returns a dict with ``organizations`` (list of {id, name}) and
+        ``channels`` (list of channel docs carrying organization_id and a
+        ``supported`` flag). This NEVER hits the Buffer API — the whole point
+        is to spend zero quota on account info per post.
+        """
+        doc = self.buffer_account.find_one({"_id": "global"}) or {}
+        channels = [c for c in (doc.get("channels") or []) if isinstance(c, dict) and c.get("id")]
+        orgs = [o for o in (doc.get("organizations") or []) if isinstance(o, dict) and o.get("id")]
+        if not channels:
+            raise BufferAPIError(
+                "no Buffer account info cached yet — open the Auto Post settings and click "
+                '"Refresh from Buffer" once (this is done on purpose: account info is '
+                "fetched once and cached, so posts spend no quota on it)"
+            )
+        return {"organizations": orgs, "channels": channels}
+
+    def _log_buffer_request(self, name: str, ok: bool, detail: str = "") -> None:
+        """Record one Buffer API request in the buffer_request_logs collection.
+
+        Wired into BufferClient(on_request=...) — the callback must never
+        raise, and a logging failure must never break a post.
+        """
+        try:
+            self.request_logs.insert_one({
+                "name": str(name or "Buffer request")[:200],
+                "status": "success" if ok else "failed",
+                "detail": str(detail or "")[:500],
+                "created_at": utcnow(),
+            })
+        except Exception:  # noqa: BLE001
+            log.exception("failed to record a Buffer request log")
+
+    # --- Caption library ----------------------------------------------------------------
+
+    def _caption_filter(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """Mongo filter for the captions a post may draw from.
+
+        * caption_mode "random"   → every caption in the library;
+        * caption_mode "selected" → only the captions the operator selected
+          in the config (unknown ids simply match nothing).
+        """
+        if str(cfg.get("caption_mode") or "random") == "selected":
+            ids = []
+            for raw in (cfg.get("selected_caption_ids") or []):
+                try:
+                    ids.append(ObjectId(str(raw)))
+                except Exception:
+                    continue
+            return {"_id": {"$in": ids}} if ids else {"_id": {"$in": []}}
+        return {}
+
+    def _caption_candidates(self, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+        """The captions available for the next post (per the config policy)."""
+        try:
+            return list(self.captions.find(self._caption_filter(cfg)))
+        except Exception:
+            return []
+
+    @staticmethod
+    def _no_caption_error(cfg: dict[str, Any]) -> str:
+        mode = str(cfg.get("caption_mode") or "random")
+        if mode == "selected":
+            return (
+                "no caption selected (or the selected captions no longer exist) — "
+                "pick captions in the Auto Post settings or switch back to random"
+            )
+        return (
+            "the caption library is empty — create captions on the /captions page "
+            "before posting (no caption = no post, by design)"
+        )
+
+    def _pick_caption(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """Pick the caption with the fewest usages (ties broken randomly)."""
+        candidates = self._caption_candidates(cfg)
+        if not candidates:
+            raise _NoCaptionAvailable(self._no_caption_error(cfg))
+        return min(
+            candidates,
+            key=lambda c: (int(c.get("usage_count") or 0), random.random()),
+        )
 
     def _resolve_caption(self, template: str, slice_doc: dict[str, Any]) -> str:
         """Resolve caption placeholders: {{audio_name}}, {{video_url}}."""

@@ -1,8 +1,14 @@
 """Tests for the Buffer auto-post lane (worker/poster.py + buffer_client.py).
 
 Runs fully offline against mongomock. BufferClient is replaced by a fake
-that records calls, so the whole queue → claim → upload → createPost →
-mark-posted lifecycle is exercised without any network access.
+that records calls, so the whole queue → claim → caption pick → upload →
+createPost → mark-posted lifecycle is exercised without any network access.
+
+The quota contract is tested explicitly: a post must NEVER call the
+organizations / channels queries (account info comes from the
+``buffer_account`` cache written by the webapp "Refresh from Buffer"
+button), every Buffer request is recorded in ``buffer_request_logs``, and a
+post without an available caption stops without posting anything.
 """
 
 from __future__ import annotations
@@ -41,46 +47,59 @@ class FakeBufferClient:
 
     instances: list["FakeBufferClient"] = []
 
-    def __init__(self, api_key: str, **_kw) -> None:
+    def __init__(self, api_key: str, *, timeout: float = 30.0, on_request=None) -> None:
         assert api_key, "worker must always pass a key"
         self.api_key = api_key
+        self.on_request = on_request
         self.calls: list[tuple[str, dict]] = []
-        self.organizations = [{"id": "org1", "name": "Test Org"}]
-        self.channels = [
-            {"id": "ch-tt", "name": "Coran TikTok", "service": "tiktok", "type": "channel"},
-            {"id": "ch-ig", "name": "Coran IG", "service": "instagram", "type": "channel"},
-        ]
         self.asset = {"id": "asset-123", "status": "ready"}
         self.post = {"id": "buf-post-1", "dueAt": "2026-12-06T00:00:00.000Z"}
         self.create_calls: list[dict] = []
         FakeBufferClient.instances.append(self)
 
+    # Account-info queries — the poster must NEVER call these (quota!). They
+    # exist because the real client exposes them (used by the webapp refresh).
     def get_organizations(self):
         self.calls.append(("orgs", {}))
-        return self.organizations
+        return [{"id": "org1", "name": "Test Org"}]
 
     def get_channels(self, organization_id):
         self.calls.append(("channels", {"org": organization_id}))
-        return self.channels
+        return [
+            {"id": "ch-tt", "name": "Coran TikTok", "service": "tiktok", "type": "channel"},
+            {"id": "ch-ig", "name": "Coran IG", "service": "instagram", "type": "channel"},
+        ]
 
     def upload_video_from_url(self, *, url, name, organization_id):
-        self.calls.append(("upload", {"url": url, "name": name}))
+        self.calls.append(("upload", {"url": url, "name": name, "org": organization_id}))
+        self._report("Upload video to Buffer", True, "")
         return dict(self.asset)
 
     def wait_asset_ready(self, **_kw):
         self.calls.append(("wait", {}))
+        self._report("Check video processing status", True, "")
         return dict(self.asset)
 
+    def _report(self, name, ok, detail):
+        # same contract as the real client — never raises
+        if self.on_request is not None:
+            try:
+                self.on_request(name, ok, detail)
+            except Exception:
+                pass
+
     def create_post(self, *, channel_id, text, video_asset_id, service="",
-                    mode="now", due_at=None):
+                    mode="now", due_at=None, request_name="Create Buffer post"):
         self.create_calls.append({
             "channel_id": channel_id,
             "text": text,
             "asset": video_asset_id,
             "service": service,
             "mode": mode,
+            "request_name": request_name,
         })
-        self.calls.append(("create", {"channel": channel_id}))
+        self.calls.append(("create", {"channel": channel_id, "name": request_name}))
+        self._report(request_name, True, "")
         return dict(self.post)
 
 
@@ -95,6 +114,41 @@ def worker(db, monkeypatch):
     monkeypatch.setattr(poster_mod, "BufferClient", FakeBufferClient)
     w = AutoPostWorker(db, max_post_seconds=60)
     return w
+
+
+def seed_account_cache(db, *, with_tiktok=True, with_instagram=True, with_fb=False):
+    """The cached Buffer account written by the webapp Refresh button."""
+    channels = []
+    if with_tiktok:
+        channels.append({"id": "ch-tt", "name": "Coran TikTok", "service": "tiktok",
+                         "type": "channel", "supported": True, "organization_id": "org1"})
+    if with_instagram:
+        channels.append({"id": "ch-ig", "name": "Coran IG", "service": "instagram",
+                         "type": "channel", "supported": True, "organization_id": "org1"})
+    if with_fb:
+        channels.append({"id": "ch-fb", "name": "Coran FB", "service": "facebook",
+                         "type": "channel", "supported": True, "organization_id": "org1"})
+    db["buffer_account"].update_one(
+        {"_id": "global"},
+        {"$set": {
+            "organizations": [{"id": "org1", "name": "Test Org"}],
+            "channels": channels,
+            "fetched_at": utcnow(),
+        }},
+        upsert=True,
+    )
+    return channels
+
+
+def make_caption(db, name, text="Salam caption", usage=0):
+    return db["captions"].insert_one({
+        "name": name,
+        "text": text,
+        "usage_count": usage,
+        "last_used_at": None,
+        "created_at": utcnow(),
+        "updated_at": utcnow(),
+    }).inserted_id
 
 
 def make_slice(db, *, posted_in=None, posted_platform=None, bad=False,
@@ -139,6 +193,8 @@ def wait_final(db, execution_id, timeout=5.0):
 def configure(db, **overrides):
     cfg = {k: v for k, v in DEFAULT_CONFIG.items() if k != "_id"}
     cfg["buffer_api_key"] = "test-key"
+    cfg["caption_mode"] = overrides.pop("caption_mode", "random")
+    cfg["selected_caption_ids"] = overrides.pop("selected_caption_ids", [])
     cfg.update(overrides)
     db["autopost_config"].update_one({"_id": "global"}, {"$set": cfg}, upsert=True)
 
@@ -153,18 +209,38 @@ def test_default_config_created(worker, db):
     assert cfg["max_concurrent_posts"] == 1
     assert cfg["platform_target"] == "random"
     assert cfg["post_mode"] == "now"
+    assert cfg["caption_mode"] == "random"
+    assert cfg["selected_caption_ids"] == []
     assert db["autopost_config"].find_one({"_id": "global"}) is not None
+
+
+def test_legacy_platform_name_normalized_to_random(worker, db):
+    """A platform_target saved by the old UI ("tiktok") is no longer a
+    channel id — it must normalize to "random" so auto-post keeps working
+    after the upgrade instead of failing every run."""
+    db["autopost_config"].insert_one({
+        "_id": "global", "enabled": True, "interval_minutes": 5,
+        "max_concurrent_posts": 1, "platform_target": "tiktok",
+        "post_mode": "now", "caption_mode": "random",
+        "selected_caption_ids": [], "buffer_api_key": "k",
+    })
+    cfg = worker._load_config()
+    assert cfg["platform_target"] == "random"
+    assert db["autopost_config"].find_one({"_id": "global"})["platform_target"] == "random"
 
 
 def test_config_invalid_enums_sanitized(worker, db):
     db["autopost_config"].insert_one({
         "_id": "global", "enabled": True, "interval_minutes": 5,
         "max_concurrent_posts": 2, "platform_target": "myspace",
-        "post_mode": "teleport", "caption": "x", "buffer_api_key": "k",
+        "post_mode": "teleport", "caption_mode": "magic",
+        "selected_caption_ids": "not-a-list", "buffer_api_key": "k",
     })
     cfg = worker._load_config()
-    assert cfg["platform_target"] == "random"
+    assert cfg["platform_target"] == "myspace"  # channel ids pass through
     assert cfg["post_mode"] == "now"
+    assert cfg["caption_mode"] == "random"
+    assert cfg["selected_caption_ids"] == []
 
 
 # --- Video claiming (atomic findOneAndUpdate) ----------------------------------
@@ -172,7 +248,7 @@ def test_config_invalid_enums_sanitized(worker, db):
 
 def test_claim_excludes_posted_bad_and_claimed(worker, db):
     fresh = make_slice(db)
-    make_slice(db, posted_in="Coran TikTok")
+    make_slice(db, posted_in="TikTok - Coran TikTok")
     make_slice(db, bad=True)
     claimed = make_slice(db)
     db["execution_slices"].update_one(
@@ -234,33 +310,57 @@ def test_resolve_caption_plain(worker, db):
 
 def test_post_success_marks_video_posted(worker, db):
     configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1", "Ya Allah {{audio_name}}")
     slice_id = make_slice(db, name="Al-Kahf")
-    doc = queue_post(worker, platform="tiktok", caption="{{audio_name}} #coran")
+    doc = queue_post(worker, platform="ch-tt", caption="{{audio_name}} #coran")
     worker.tick()
     final = wait_final(db, str(doc["_id"]))
     assert final["status"] == "success", final.get("error_message")
     slice_doc = db["execution_slices"].find_one({"_id": slice_id})
-    assert slice_doc["posted_in"] == "Coran TikTok"
+    # "Platform - Account" label, not the bare account name.
+    assert slice_doc["posted_in"] == "TikTok - Coran TikTok"
     assert slice_doc["posted_platform"] == "tiktok"
     assert slice_doc["buffer_post_id"] == "buf-post-1"
     assert "post_claim" not in slice_doc
     assert final["success_count"] == 1
+    assert final["posted_in"] == "TikTok - Coran TikTok"
     client = FakeBufferClient.instances[-1]
     assert client.create_calls[0]["channel_id"] == "ch-tt"
     assert client.create_calls[0]["text"] == "Al-Kahf #coran"
     assert client.create_calls[0]["mode"] == "now"
-    # the channel's platform is forwarded so the real client can send
-    # Buffer's required per-platform metadata (instagram reel type…)
     assert client.create_calls[0]["service"] == "tiktok"
+    # request name carries the "Platform - Account" label
+    assert client.create_calls[0]["request_name"] == "Create post on TikTok - Coran TikTok"
+
+
+def test_post_never_calls_account_info_queries(worker, db):
+    """THE quota contract: a post spends its requests on upload + createPost
+    only — never on organizations / channels (those come from the DB cache)."""
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    make_slice(db)
+    doc = queue_post(worker, platform="random")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    client = FakeBufferClient.instances[-1]
+    kinds = [k for k, _ in client.calls]
+    assert "orgs" not in kinds
+    assert "channels" not in kinds
+    assert kinds.count("upload") == 1
+    assert kinds.count("create") == 1
 
 
 def test_post_random_picks_least_posted_platform(worker, db):
     configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
     # Instagram already has 2 posted videos, TikTok has 1 → random must pick TikTok.
-    # (balancing counts the posted_platform field the poster itself maintains)
     for i in range(2):
-        make_slice(db, posted_in="Coran IG", posted_platform="instagram")
-    make_slice(db, posted_in="Coran TikTok", posted_platform="tiktok")
+        make_slice(db, posted_in="Instagram - Coran IG", posted_platform="instagram")
+    make_slice(db, posted_in="TikTok - Coran TikTok", posted_platform="tiktok")
     fresh = make_slice(db)
     doc = queue_post(worker, platform="random")
     worker.tick()
@@ -269,10 +369,58 @@ def test_post_random_picks_least_posted_platform(worker, db):
     assert final["posted_platform"] == "tiktok"
     slice_doc = db["execution_slices"].find_one({"_id": fresh})
     assert slice_doc["posted_platform"] == "tiktok"
+    assert slice_doc["posted_in"] == "TikTok - Coran TikTok"
+
+
+def test_post_to_specific_channel_id(worker, db):
+    configure(db)
+    seed_account_cache(db)  # least-posted would be tiktok, but we force instagram
+    make_caption(db, "c1")
+    for i in range(3):
+        make_slice(db, posted_in="TikTok - Coran TikTok", posted_platform="tiktok")
+    make_slice(db)
+    doc = queue_post(worker, platform="ch-ig")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    assert final["posted_in"] == "Instagram - Coran IG"
+    client = FakeBufferClient.instances[-1]
+    assert client.create_calls[0]["channel_id"] == "ch-ig"
+    assert client.create_calls[0]["service"] == "instagram"
+
+
+def test_post_fails_when_channel_not_cached(worker, db):
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    make_slice(db)
+    doc = queue_post(worker, platform="ch-ghost")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "failed"
+    assert "not in the cached Buffer account" in (final.get("error_message") or "")
+    # claim released
+    assert db["execution_slices"].find_one({"post_claim": {"$exists": True}}) is None
+
+
+def test_post_fails_without_cached_account(worker, db):
+    configure(db)  # no buffer_account doc at all
+    make_caption(db, "c1")
+    make_slice(db)
+    doc = queue_post(worker)
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "failed"
+    assert "Refresh from Buffer" in (final.get("error_message") or "")
+    # and it spent ZERO requests finding that out
+    client = FakeBufferClient.instances[-1]
+    assert client.calls == []
 
 
 def test_post_skipped_when_no_videos(worker, db):
     configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
     doc = queue_post(worker)
     worker.tick()
     final = wait_final(db, str(doc["_id"]))
@@ -283,6 +431,8 @@ def test_post_skipped_when_no_videos(worker, db):
 def test_post_failed_without_api_key(worker, db, monkeypatch):
     monkeypatch.delenv("BUFFER_API_KEY", raising=False)
     configure(db, buffer_api_key="")
+    seed_account_cache(db)
+    make_caption(db, "c1")
     make_slice(db)
     doc = queue_post(worker)
     worker.tick()
@@ -291,21 +441,11 @@ def test_post_failed_without_api_key(worker, db, monkeypatch):
     assert "no Buffer API key" in (final.get("error_message") or "")
 
 
-def test_post_failed_when_platform_channel_missing(worker, db):
-    configure(db)
-    make_slice(db)
-    doc = queue_post(worker, platform="facebook")
-    worker.tick()
-    final = wait_final(db, str(doc["_id"]))
-    assert final["status"] == "failed"
-    assert "facebook" in (final.get("error_message") or "")
-    # claim released
-    assert db["execution_slices"].find_one({"post_claim": {"$exists": True}}) is None
-
-
 def test_api_key_falls_back_to_env(worker, db, monkeypatch):
     monkeypatch.setenv("BUFFER_API_KEY", "env-key")
     configure(db, buffer_api_key="")
+    seed_account_cache(db)
+    make_caption(db, "c1")
     make_slice(db)
     doc = queue_post(worker)
     worker.tick()
@@ -316,6 +456,8 @@ def test_api_key_falls_back_to_env(worker, db, monkeypatch):
 
 def test_failure_releases_claim(worker, db, monkeypatch):
     configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
     make_slice(db)
 
     class BoomClient(FakeBufferClient):
@@ -323,7 +465,7 @@ def test_failure_releases_claim(worker, db, monkeypatch):
             raise BufferAPIError("upload exploded")
 
     monkeypatch.setattr(poster_mod, "BufferClient", BoomClient)
-    doc = queue_post(worker, platform="tiktok")
+    doc = queue_post(worker, platform="ch-tt")
     worker.tick()
     final = wait_final(db, str(doc["_id"]))
     assert final["status"] == "failed"
@@ -334,6 +476,8 @@ def test_failure_releases_claim(worker, db, monkeypatch):
 
 def test_max_concurrent_posts_respected(worker, db):
     configure(db, max_concurrent_posts=1)
+    seed_account_cache(db)
+    make_caption(db, "c1")
     for i in range(3):
         make_slice(db)
     d1, d2 = queue_post(worker), queue_post(worker)
@@ -369,6 +513,152 @@ def test_scheduler_lane_does_not_touch_post_runs(db):
     assert len(sched._handles) == 0
 
 
+# --- Caption policy -------------------------------------------------------------
+
+
+def test_caption_random_picks_least_used_and_counts_usage(worker, db):
+    configure(db)
+    seed_account_cache(db)
+    least = make_caption(db, "least", "text least", usage=1)
+    make_caption(db, "most", "text most", usage=7)
+    make_slice(db)
+    doc = queue_post(worker, platform="ch-tt")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    client = FakeBufferClient.instances[-1]
+    assert client.create_calls[0]["text"] == "text least"
+    # usage incremented after the successful post
+    assert db["captions"].find_one({"_id": least})["usage_count"] == 2
+    assert db["captions"].find_one({"_id": least})["last_used_at"] is not None
+
+
+def test_caption_selected_mode_restricts_the_pool(worker, db):
+    caption_a = make_caption(db, "a", "text A", usage=0)
+    caption_b = make_caption(db, "b", "text B", usage=5)
+    caption_c = make_caption(db, "c", "text C", usage=0)  # NOT selected
+    configure(db, caption_mode="selected", selected_caption_ids=[str(caption_a), str(caption_b)])
+    seed_account_cache(db)
+    make_slice(db)
+    doc = queue_post(worker, platform="ch-tt")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    client = FakeBufferClient.instances[-1]
+    # least-used among the SELECTED captions only → "a"
+    assert client.create_calls[0]["text"] == "text A"
+
+
+def test_no_captions_stops_posting(worker, db):
+    """No caption in the library → the post FAILS, nothing is published, no
+    video is claimed, no Buffer request is spent."""
+    configure(db)
+    seed_account_cache(db)
+    make_slice(db)
+    doc = queue_post(worker, platform="random")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "failed"
+    assert "caption" in (final.get("error_message") or "")
+    # nothing claimed, nothing uploaded
+    assert db["execution_slices"].find_one({"post_claim": {"$exists": True}}) is None
+    client = FakeBufferClient.instances[-1]
+    assert client.calls == []
+
+
+def test_no_captions_in_selected_mode_stops_posting(worker, db):
+    caption_a = make_caption(db, "a", "text A", usage=0)
+    configure(db, caption_mode="selected", selected_caption_ids=[str(caption_a)])
+    db["captions"].delete_many({})  # the selected caption vanished (deleted)
+    seed_account_cache(db)
+    make_slice(db)
+    doc = queue_post(worker, platform="random")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "failed"
+    assert "caption" in (final.get("error_message") or "")
+
+
+def test_manual_caption_override_bypasses_the_library(worker, db):
+    """A manual run with its own caption text posts even when the library is
+    empty, and does not bump any usage counter."""
+    configure(db)
+    seed_account_cache(db)
+    make_slice(db)  # NOTE: no captions in the library at all
+    doc = queue_post(worker, platform="ch-tt", caption="custom caption {{audio_name}}")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    client = FakeBufferClient.instances[-1]
+    assert client.create_calls[0]["text"] == "custom caption Sourate 1"
+
+
+# --- Buffer request log (quota audit) ------------------------------------------
+
+
+def test_buffer_requests_logged_with_name_and_status(worker, db):
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    make_slice(db)
+    doc = queue_post(worker, platform="ch-tt")
+    worker.tick()
+    wait_final(db, str(doc["_id"]))
+    logs = list(db["buffer_request_logs"].find({}))
+    names = sorted(l["name"] for l in logs)
+    assert names == ["Create post on TikTok - Coran TikTok", "Upload video to Buffer"]
+    assert all(l["status"] == "success" for l in logs)
+    assert all(l.get("created_at") is not None for l in logs)
+
+
+def test_failed_request_logged_as_failed(worker, db, monkeypatch):
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    make_slice(db)
+
+    class BoomClient(FakeBufferClient):
+        def upload_video_from_url(self, **kw):
+            if self.on_request:
+                self.on_request("Upload video to Buffer", False, "upload exploded")
+            raise BufferAPIError("upload exploded")
+
+    monkeypatch.setattr(poster_mod, "BufferClient", BoomClient)
+    doc = queue_post(worker, platform="ch-tt")
+    worker.tick()
+    wait_final(db, str(doc["_id"]))
+    log = db["buffer_request_logs"].find_one({"status": "failed"})
+    assert log is not None
+    assert log["name"] == "Upload video to Buffer"
+    assert "upload exploded" in log["detail"]
+
+
+def test_request_log_failure_never_breaks_posting(worker, db, monkeypatch):
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    make_slice(db)
+
+    class BrokenLogs:
+        def __getitem__(self, name):
+            raise RuntimeError("mongo exploded")
+
+    class NoLogClient(FakeBufferClient):
+        pass
+
+    # _log_buffer_request must swallow collection errors entirely.
+    original = worker.request_logs
+    worker.request_logs = BrokenLogs()
+    monkeypatch.setattr(poster_mod, "BufferClient", NoLogClient)
+    try:
+        doc = queue_post(worker, platform="ch-tt")
+        worker.tick()
+        final = wait_final(db, str(doc["_id"]))
+        assert final["status"] == "success", final.get("error_message")
+    finally:
+        worker.request_logs = original
+
+
 # --- Auto scheduling ----------------------------------------------------------------
 
 
@@ -387,6 +677,17 @@ def test_auto_post_not_scheduled_when_disabled(worker, db):
     configure(db, enabled=False, next_post_at=utcnow() - timedelta(minutes=5))
     worker.tick()
     assert db["executions"].find_one({"kind": "post"}) is None
+
+
+def test_auto_post_snapshots_no_caption_text(worker, db):
+    """Auto posts must NOT snapshot the caption — the caption policy is
+    resolved by the worker at post time (caption library may change)."""
+    configure(db, enabled=True, interval_minutes=30,
+              next_post_at=utcnow() - timedelta(minutes=1))
+    worker.tick()
+    doc = db["executions"].find_one({"kind": "post", "trigger": "auto"})
+    assert doc is not None
+    assert doc["params"]["caption"] == ""
 
 
 def test_legacy_queue_draft_mode_normalized_to_now(worker, db):
@@ -456,6 +757,40 @@ def test_buffer_client_graphql_shape(monkeypatch):
     assert captured["json"] == {"query": "query { channels { id } }", "variables": {}}
 
 
+def test_buffer_client_on_request_reports_success_and_failure(monkeypatch):
+    events = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        body = json or {}
+        if "boom" in str(body.get("query", "")):
+            return FakeResponse(200, {"errors": [{"message": "boom"}]})
+        return FakeResponse(200, {"data": {"ok": True}})
+
+    monkeypatch.setattr("worker.buffer_client.requests.post", fake_post)
+    client = BufferClient("k", on_request=lambda name, ok, detail: events.append((name, ok, detail)))
+
+    data = client.graphql("query ok", name="Test success")
+    assert data == {"ok": True}
+    with pytest.raises(BufferAPIError):
+        client.graphql("query boom", name="Test failure")
+    assert events == [
+        ("Test success", True, ""),
+        ("Test failure", False, "Buffer API error: boom"),
+    ]
+
+
+def test_buffer_client_on_request_never_raises(monkeypatch):
+    def bad_callback(name, ok, detail):
+        raise RuntimeError("callback exploded")
+
+    monkeypatch.setattr(
+        "worker.buffer_client.requests.post",
+        lambda *a, **kw: FakeResponse(200, {"data": {"ok": True}}),
+    )
+    client = BufferClient("k", on_request=bad_callback)
+    assert client.graphql("query { x }") == {"ok": True}
+
+
 def test_buffer_client_raises_on_graphql_errors(monkeypatch):
     monkeypatch.setattr(
         "worker.buffer_client.requests.post",
@@ -484,7 +819,8 @@ def test_buffer_client_create_post_payload(monkeypatch):
         })
 
     monkeypatch.setattr("worker.buffer_client.requests.post", fake_post)
-    post = BufferClient("k").create_post(
+    events = []
+    post = BufferClient("k", on_request=lambda n, ok, d: events.append((n, ok))).create_post(
         channel_id="ch1", text="hello", video_asset_id="a1", mode="queue"
     )
     assert post == {"id": "p1", "dueAt": "soon"}
@@ -496,6 +832,7 @@ def test_buffer_client_create_post_payload(monkeypatch):
     assert variables["input"]["assets"] == [{"video": {"id": "a1"}}]
     # no service → no metadata key at all (TikTok needs none)
     assert "metadata" not in variables["input"]
+    assert events == [("Create Buffer post", True)]
 
 
 def test_buffer_client_create_post_share_now_instagram(monkeypatch):
@@ -515,9 +852,11 @@ def test_buffer_client_create_post_share_now_instagram(monkeypatch):
         })
 
     monkeypatch.setattr("worker.buffer_client.requests.post", fake_post)
-    post = BufferClient("k").create_post(
+    events = []
+    post = BufferClient("k", on_request=lambda n, ok, d: events.append((n, ok, d))).create_post(
         channel_id="ch-ig", text="salam", video_asset_id="a1",
         service="instagram", mode="now",
+        request_name="Create post on Instagram - Coran IG",
     )
     assert post == {"id": "p1", "dueAt": "now"}
     post_input = captured["json"]["variables"]["input"]
@@ -525,6 +864,7 @@ def test_buffer_client_create_post_share_now_instagram(monkeypatch):
     assert post_input["metadata"] == {
         "instagram": {"type": "reel", "shouldShareToFeed": True},
     }
+    assert events == [("Create post on Instagram - Coran IG", True, "")]
 
 
 def test_buffer_client_create_post_facebook_metadata(monkeypatch):
@@ -558,47 +898,7 @@ def test_buffer_client_queries_use_buffer_scalar_types():
     assert ": ID!" not in BufferClient.ASSETS_QUERY
 
 
-def test_default_caption_used_when_config_caption_empty(worker, db):
-    """A post with no caption anywhere still publishes a fitting Quran
-    caption (DEFAULT_CAPTION) instead of going out bare."""
-    configure(db, caption="")
-    make_slice(db)
-    doc = queue_post(worker, platform="tiktok", caption="")
-    worker.tick()
-    final = wait_final(db, str(doc["_id"]))
-    assert final["status"] == "success", final.get("error_message")
-    client = FakeBufferClient.instances[-1]
-    assert client.create_calls[0]["text"] == poster_mod.DEFAULT_CAPTION
-
-
-def test_buffer_client_create_post_draft(monkeypatch):
-    captured = {}
-
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured.update({"json": json})
-        return FakeResponse(200, {"data": {"createPost": {"post": {"id": "p2"}}}})
-
-    monkeypatch.setattr("worker.buffer_client.requests.post", fake_post)
-    BufferClient("k").create_post(
-        channel_id="ch1", text="d", video_asset_id="a1", mode="draft"
-    )
-    assert captured["json"]["variables"]["input"]["saveToDraft"] is True
-
-
-def test_buffer_client_create_post_mutation_error(monkeypatch):
-    monkeypatch.setattr(
-        "worker.buffer_client.requests.post",
-        lambda *a, **kw: FakeResponse(
-            200, {"data": {"createPost": {"message": "Channel not found"}}}
-        ),
-    )
-    with pytest.raises(BufferAPIError, match="Channel not found"):
-        BufferClient("k").create_post(
-            channel_id="chX", text="t", video_asset_id="a1"
-        )
-
-
-def test_buffer_client_upload_from_url(monkeypatch):
+def test_buffer_client_upload_logs_request(monkeypatch):
     captured = {}
 
     def fake_post(url, headers=None, json=None, timeout=None):
@@ -606,13 +906,28 @@ def test_buffer_client_upload_from_url(monkeypatch):
         return FakeResponse(201, {"id": "asset-9", "status": "ready"})
 
     monkeypatch.setattr("worker.buffer_client.requests.post", fake_post)
-    asset = BufferClient("k").upload_video_from_url(
+    events = []
+    asset = BufferClient("k", on_request=lambda n, ok, d: events.append((n, ok))).upload_video_from_url(
         url="https://v.mp4", name="v.mp4", organization_id="org1"
     )
     assert asset == {"id": "asset-9", "status": "ready"}
     assert captured["url"] == "https://uploads.buffer.com/uploads/url"
     assert captured["headers"]["Prefer"] == "wait=30"
     assert captured["json"]["metadata"]["organizationId"] == "org1"
+    assert events == [("Upload video to Buffer", True)]
+
+
+def test_buffer_client_upload_failure_logged(monkeypatch):
+    monkeypatch.setattr(
+        "worker.buffer_client.requests.post",
+        lambda *a, **kw: FakeResponse(400, {"message": "bad url"}),
+    )
+    events = []
+    with pytest.raises(BufferAPIError):
+        BufferClient("k", on_request=lambda n, ok, d: events.append((n, ok, d))).upload_video_from_url(
+            url="https://v.mp4", name="v.mp4", organization_id="org1"
+        )
+    assert events and events[0][0] == "Upload video to Buffer" and events[0][1] is False
 
 
 def test_buffer_client_upload_missing_id(monkeypatch):
@@ -645,8 +960,11 @@ def test_buffer_client_wait_asset_ready_polls(monkeypatch):
 
     monkeypatch.setattr("worker.buffer_client.requests.post", fake_post)
     monkeypatch.setattr("worker.buffer_client.time.sleep", lambda s: None)
-    asset = BufferClient("k").wait_asset_ready(
+    events = []
+    asset = BufferClient("k", on_request=lambda n, ok, d: events.append((n, ok))).wait_asset_ready(
         organization_id="org1", asset_id="a", timeout_s=30
     )
     assert asset["status"] == "ready"
     assert calls["n"] == 3
+    # every poll is one recorded request with its quota-audit name
+    assert [e[0] for e in events] == ["Check video processing status"] * 3

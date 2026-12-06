@@ -107,8 +107,20 @@ and publishes them for you through **Buffer** — no more manual posting.
    (the account email must be verified) → *+ New Key*.
 3. In the webapp open **Auto Post** (sidebar → PUBLISHING), paste the key
    in **Buffer connection** and **Save key**.
-4. Click **Test connection** — the page lists every channel your Buffer
-   account sees and marks the ones auto-post can publish to.
+4. Click **⟳ Refresh from Buffer** — the page fetches your organizations +
+   channels **once** (1-2 API requests), caches them in the database and
+   lists every channel, marking the ones auto-post can publish to as
+   `Platform - Account` (e.g. `TikTok - Coran TikTok`). Click it again any
+   time you connect/disconnect a channel in Buffer or change your account —
+   that is the only moment account info is ever fetched.
+
+**API quota (Buffer free plan ≈ 1000 requests / 30 days):** account info
+(ids, platforms) is read from the database cache, never re-fetched per
+post — a post costs **~2 requests** (upload + createPost, plus an
+occasional processing-status check for slow videos). Every request is
+recorded in the **BUFFER API USAGE** section of the Auto Post page: totals
+per day / per month (switchable), the last-30-days total, and the complete
+per-request log (name, datetime, status).
 
 **Then configure:**
 
@@ -117,24 +129,39 @@ and publishes them for you through **Buffer** — no more manual posting.
 | Auto post | OFF | the master toggle (same behaviour as auto-run) |
 | Interval | 60 min | time between two scheduled posts |
 | Max posts at once | 1 | parallel post executions |
-| Platform | random | `tiktok` / `instagram` / `facebook` / **random** = each post goes to the platform with the fewest posts so far (even spread) |
+| Platform | random | **random** = each post goes to the platform with the fewest posts so far (even spread); or a specific channel picked from the refreshed list (`TikTok - Coran TikTok`) |
 | Publishing | now | every post is published **directly on the page, immediately** (Buffer `shareNow`) — never added to a queue, never scheduled for a later date |
-| Global caption | — | used by every post; supports `{{audio_name}}` and `{{video_url}}` placeholders; “Post now” can override it per run; when empty everywhere a sensible Quran caption is used |
+| Random caption | ON | every post takes the **least-used caption** of the library (even spread); OFF = post only with the captions you pick (same least-used rule, restricted to the selection) |
+
+**Captions** are managed on the **/captions** page (sidebar → PUBLISHING →
+Captions): add / edit / delete with search, sort, filter and pagination.
+Each caption is a unique name + the post text (`{{audio_name}}` and
+`{{video_url}}` placeholders supported), and its usage count is
+incremented per published post so the least-used rotation keeps them even.
+**There is no default caption anymore: when no caption is available, the
+post stops and nothing is published** (check the /captions page if every
+post fails).
 
 **How a post executes** (watch it live in the popup, same as a run):
 
-1. the worker resolves the platform → channel (least-used channel when
-   you have several on the same platform);
-2. it claims a random **unposted, non-bad** video — atomically with
+1. the worker resolves the target from the **cached** account info —
+   "random" picks the least-posted platform, then the least-used channel
+   of that platform; a specific channel goes straight there;
+2. it checks that a caption is available (library or selection) — **no
+   caption = no post**;
+3. it claims a random **unposted, non-bad** video — atomically with
    MongoDB `findOneAndUpdate`, so parallel posts can never pick the same
    video — and marks it claimed;
-3. it uploads the MP4 to Buffer from its Cloudinary URL and waits for
-   processing;
-4. it creates the post **with `mode: shareNow` so it goes live on the
+4. it uploads the MP4 to Buffer from its Cloudinary URL (the upload
+   endpoint long-waits up to 30s server-side, so most videos need no
+   status check at all) and picks the least-used caption;
+5. it creates the post **with `mode: shareNow` so it goes live on the
    page right away**, plus the per-platform metadata Buffer requires
    (Instagram reels need `metadata.instagram.type`); on success the video
-   is marked as **posted** (`posted_in` + platform on the /outputs page),
-   on failure the claim is released so a later post can retry it.
+   is marked as **posted** on the /outputs page with the
+   `Platform - Account` label (e.g. `TikTok - Coran TikTok`), the caption
+   usage count is incremented, and on failure the claim is released so a
+   later post can retry it.
 
 Notes:
 - Posts publish **immediately** on the page (Buffer `shareNow`) — nothing
@@ -142,7 +169,7 @@ Notes:
   limit of 10 scheduled posts per channel never applies.
 - Posts appear in **Executions** with the `posts` type filter, with the
   same live logs, cancel, date filters and pagination as runs.
-- Verified end to end against the live API: connection test, channel
+- Verified end to end against the live API: connection/refresh, channel
   listing, URL upload and a real `shareNow` post (Instagram reel) all
   confirmed working.
 

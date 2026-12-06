@@ -77,8 +77,23 @@ export type ExecutionKind = "pipeline" | "post";
 /** Platforms the auto-post worker can publish to (Buffer channels). */
 export const SUPPORTED_PLATFORMS = ["tiktok", "instagram", "facebook"] as const;
 export type Platform = (typeof SUPPORTED_PLATFORMS)[number];
-export type PlatformTarget = "random" | Platform;
-export const PLATFORM_TARGETS = ["random", ...SUPPORTED_PLATFORMS] as const;
+
+/** Pretty names used in "Platform - Account" labels. */
+export const PLATFORM_DISPLAY_NAMES: Record<string, string> = {
+  tiktok: "TikTok",
+  instagram: "Instagram",
+  facebook: "Facebook",
+};
+
+export function platformDisplayName(service: string): string {
+  return PLATFORM_DISPLAY_NAMES[service?.toLowerCase()] ?? service;
+}
+
+/**
+ * The configured target: "random" (least-posted platform) or the id of a
+ * channel cached from Buffer ("TikTok - Coran TikTok" in the UI).
+ */
+export type PlatformTarget = "random" | (string & {});
 
 /** How the Buffer post is scheduled: publish now / add to queue / draft. */
 export type PostMode = "now" | "queue" | "draft";
@@ -171,7 +186,9 @@ export type SchedulerConfigRaw = { _id: string; [key: string]: any };
 
 /** Params carried by a post execution (kind: "post"). */
 export interface PostRunParams {
-  platform: PlatformTarget;
+  /** "random" or a Buffer channel id (resolved against the cached account). */
+  platform: string;
+  /** Manual caption text override — empty = apply the config caption policy. */
   caption: string;
   post_mode: PostMode;
 }
@@ -182,14 +199,71 @@ export const DEFAULT_POST_PARAMS: PostRunParams = {
   post_mode: "now",
 };
 
+/** How the caption is picked for each post (from the caption library). */
+export type CaptionMode = "random" | "selected";
+export const CAPTION_MODES = ["random", "selected"] as const;
+
+/**
+ * A caption in the library (captions collection): unique name + text.
+ * usage_count is incremented every time a post is published with it, so
+ * "random" mode rotates captions by least-used.
+ */
+export interface CaptionDoc {
+  _id: string;
+  name: string;
+  text: string;
+  usage_count: number;
+  last_used_at: Date | string | null;
+  created_at: Date | string;
+  updated_at?: Date | string | null;
+}
+
+/** A Buffer channel as cached in the buffer_account collection. */
+export interface CachedChannel {
+  id: string;
+  name: string;
+  service: string;
+  type: string;
+  /** tiktok / instagram / facebook (auto-post can only publish to these). */
+  supported: boolean;
+  organization_id: string;
+  /** "TikTok - Coran TikTok" — the label shown in selects and badges. */
+  display_name: string;
+}
+
+/** The cached Buffer account info (buffer_account collection, single doc). */
+export interface BufferAccountDoc {
+  _id: "global";
+  organizations: { id: string; name: string }[];
+  channels: CachedChannel[];
+  fetched_at: Date | string | null;
+}
+
+export type BufferAccountRaw = { _id: string; [key: string]: any };
+
+/** One recorded Buffer API request (buffer_request_logs collection). */
+export interface BufferRequestLogDoc {
+  _id: string;
+  /** What the request was, e.g. "Create post on TikTok - Coran TikTok". */
+  name: string;
+  status: "success" | "failed";
+  /** Error detail (empty on success). */
+  detail?: string;
+  created_at: Date | string;
+}
+
 /** Settings stored in the autopost_config collection (single doc). */
 export interface AutoPostConfigDoc {
   _id: "global";
   enabled: boolean;
   interval_minutes: number;
   max_concurrent_posts: number;
+  /** "random" or a cached Buffer channel id. */
   platform_target: PlatformTarget;
-  caption: string;
+  /** Caption policy: random (least-used of all) or a fixed selection. */
+  caption_mode: CaptionMode;
+  /** Caption ids used when caption_mode = "selected". */
+  selected_caption_ids: string[];
   post_mode: PostMode;
   next_post_at: Date | string | null;
   last_auto_post_at?: Date | string | null;
@@ -215,6 +289,14 @@ export interface AutoPostStatus extends AutoPostConfigDoc {
   api_key_masked: string | null;
   /** True when the effective key comes from the environment. */
   api_key_from_env: boolean;
+  /** Number of channels currently cached from Buffer. */
+  cached_channels_count: number;
+  /** Total captions in the library. */
+  captions_count: number;
+  /** The resolved selected caption docs (name + usage) for the picker. */
+  selected_captions: { _id: string; name: string; usage_count: number }[];
+  /** True when platform_target is a channel id that is no longer cached. */
+  platform_target_missing: boolean;
   /** Server clock, so clients can render countdowns without clock skew. */
   server_now: string;
   message?: string;

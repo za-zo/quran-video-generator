@@ -2,14 +2,20 @@
  * POST /api/auto-post/run-now — trigger a manual Buffer post (queued
  * immediately).
  *
- * Body: { platform?: "random"|"tiktok"|"instagram"|"facebook",
- *         caption?: string,
- *         post_mode?: "now"|"queue"|"draft" }
+ * Body: { platform?: "" | "random" | <cached channel id>,
+ *         caption?: string }
  *
- * Omitted/empty fields fall back to the auto-post config defaults. The
- * route inserts an execution doc with kind "post" and status "queued";
- * the poster lane of the background worker picks it up within a few
- * seconds (it polls MongoDB). If the worker is offline the post stays
+ *   platform — "" (empty) = use the config default; "random" = the
+ *              least-posted platform; otherwise the id of a channel cached
+ *              from Buffer (validated against the cache — no API request).
+ *   caption  — optional manual override text. Empty/omitted = the config
+ *              caption policy applies (random least-used / selected set),
+ *              resolved by the worker at post time.
+ *
+ * The post is ALWAYS published directly on the page (Buffer shareNow).
+ * The route inserts an execution doc with kind "post" and status
+ * "queued"; the poster lane of the background worker picks it up within a
+ * few seconds (it polls MongoDB). If the worker is offline the post stays
  * queued and executes as soon as it comes back.
  */
 
@@ -18,12 +24,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { getDb } from "@/lib/mongo";
-import {
-  stringifyIds,
-  PLATFORM_TARGETS,
-  POST_MODES,
-  type AutoPostConfigRaw,
-} from "@/lib/types";
+import { stringifyIds, type AutoPostConfigRaw, type BufferAccountRaw } from "@/lib/types";
 
 function nowStamp(): string {
   const d = new Date();
@@ -45,36 +46,15 @@ export async function POST(req: NextRequest) {
 
   const fieldErrors: Record<string, string> = {};
 
-  let platform: string | null = null;
-  if (body?.platform && body.platform !== "") {
-    platform = String(body.platform);
-    if (!(PLATFORM_TARGETS as readonly string[]).includes(platform)) {
-      fieldErrors.platform = `platform must be one of: ${PLATFORM_TARGETS.join(", ")}`;
-      platform = null;
-    }
-  }
-
+  // Optional caption override (empty = config caption policy applies).
   let caption: string | null = null;
-  if (body?.caption !== undefined && body.caption !== null) {
+  if (body?.caption !== undefined && body?.caption !== null) {
     caption = String(body.caption ?? "");
     if (caption.length > 2200) {
       fieldErrors.caption = "caption must be 2200 characters or fewer";
       caption = null;
     }
   }
-
-  let postMode: string | null = null;
-  if (body?.post_mode && body.post_mode !== "") {
-    postMode = String(body.post_mode);
-    if (!(POST_MODES as readonly string[]).includes(postMode)) {
-      fieldErrors.post_mode = `post mode must be one of: ${POST_MODES.join(", ")}`;
-      postMode = null;
-    }
-  }
-  // Direct publishing only — normalize a legacy queue/draft value (and the
-  // config fallback below) so a manual post always goes live immediately
-  // (shareNow), never queued or saved as a draft.
-  if (postMode !== "now") postMode = "now";
 
   if (Object.keys(fieldErrors).length > 0) {
     return NextResponse.json(
@@ -90,9 +70,45 @@ export async function POST(req: NextRequest) {
     const cfg = await db
       .collection<AutoPostConfigRaw>("autopost_config")
       .findOne({ _id: "global" });
-    const platformFinal = platform || String(cfg?.platform_target || "random");
-    const captionFinal = (caption ?? String(cfg?.caption ?? "")) as string;
-    // Direct publishing: always shareNow (postMode was normalized above).
+
+    // Platform: "" → config default; "random" → random; channel id → that
+    // channel (validated against the cached Buffer account — zero quota).
+    let platformFinal = "";
+    const rawPlatform = body?.platform;
+    if (rawPlatform !== undefined && rawPlatform !== null && String(rawPlatform) !== "") {
+      const p = String(rawPlatform);
+      if (p === "random") {
+        platformFinal = "random";
+      } else {
+        const cached = await db
+          .collection<BufferAccountRaw>("buffer_account")
+          .findOne({ _id: "global" });
+        const channels: any[] = (cached?.channels as any[]) ?? [];
+        const match = channels.find((c) => String(c.id) === p && c.supported);
+        if (!match) {
+          fieldErrors.platform =
+            channels.length === 0
+              ? "no channels cached yet — click \"Refresh from Buffer\" in the settings first"
+              : "platform must be \"random\" or one of the refreshed channels";
+          platformFinal = String(cfg?.platform_target || "random");
+        } else {
+          platformFinal = p;
+        }
+      }
+    }
+    if (!platformFinal) {
+      platformFinal = String(cfg?.platform_target || "random");
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+      return NextResponse.json(
+        { error: "validation failed", fieldErrors },
+        { status: 400 },
+      );
+    }
+
+    const captionFinal = (caption ?? "") as string;
+    // Direct publishing: always shareNow.
     const modeFinal = "now";
 
     const oid = new ObjectId();

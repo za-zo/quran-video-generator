@@ -3,9 +3,13 @@
 /**
  * ManualPostModal — "Post now" dialog for the Buffer publishing lane.
  *
- * Fields are pre-filled with the auto-post config defaults (the same
- * values every scheduled post uses). Empty caption = use the global
- * config caption; platform "config" = use the config value.
+ * Fields are pre-filled with the auto-post config defaults:
+ *   - platform: "config default", "random" (least-posted platform) or one
+ *     of the channels CACHED from Buffer ("TikTok - Coran TikTok") — no
+ *     API request is spent to fill this list;
+ *   - caption: optional manual override. Empty = the config caption policy
+ *     applies (random least-used / selected captions), resolved by the
+ *     worker at post time.
  * The post is ALWAYS published directly on the page (Buffer shareNow).
  *
  * On success the modal closes and the caller opens the live logs popup,
@@ -13,32 +17,35 @@
  */
 
 import { useEffect, useState } from "react";
-import type { AutoPostStatus, PlatformTarget } from "@/lib/types";
+import type { AutoPostStatus } from "@/lib/types";
 
-const PLATFORM_OPTIONS: { label: string; value: string }[] = [
-  { label: "Config default", value: "" },
-  { label: "Random (least-posted platform)", value: "random" },
-  { label: "TikTok", value: "tiktok" },
-  { label: "Instagram", value: "instagram" },
-  { label: "Facebook", value: "facebook" },
-];
+export type ChannelOption = { id: string; label: string };
 
 export function ManualPostModal({
   open,
   onClose,
   config,
+  channels,
   onTriggered,
 }: {
   open: boolean;
   onClose: () => void;
   /** Auto-post config (pre-fill). Null = defaults. */
   config: AutoPostStatus | null;
+  /** Cached supported channels — [{ id, label: "TikTok - Coran TikTok" }]. */
+  channels: ChannelOption[];
   onTriggered: (executionId: string) => void;
 }) {
   const [platform, setPlatform] = useState("");
   const [caption, setCaption] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const defaultTarget = config?.platform_target ?? "random";
+  const defaultTargetLabel =
+    defaultTarget === "random"
+      ? "random"
+      : channels.find((c) => c.id === defaultTarget)?.label ?? defaultTarget;
 
   useEffect(() => {
     if (open) {
@@ -68,7 +75,8 @@ export function ManualPostModal({
       // Always publish DIRECTLY (shareNow) — the user requirement: videos
       // go live on the page immediately, never scheduled for a later date.
       body.post_mode = "now";
-      // caption: always send — empty string means "use the config caption"
+      // caption: always send — empty string means "apply the config caption
+      // policy" (random least-used / the selected captions).
       body.caption = caption.trim();
 
       const res = await fetch("/api/auto-post/run-now", {
@@ -121,8 +129,8 @@ export function ManualPostModal({
         </div>
         <p className="text-sm text-mute mb-8">
           The worker picks a random unposted, non-bad video, uploads it to
-          Buffer and publishes it DIRECTLY on the page (share now). Empty
-          caption = the global caption in the settings.
+          Buffer and publishes it DIRECTLY on the page (share now). The
+          caption comes from the config policy unless overridden below.
         </p>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-2 mb-6">
@@ -134,17 +142,18 @@ export function ManualPostModal({
               onChange={(e) => setPlatform(e.target.value)}
               disabled={submitting}
             >
-              {PLATFORM_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                  {o.value === "" && config?.platform_target
-                    ? ` (${config.platform_target})`
-                    : ""}
+              <option value="">Config default ({defaultTargetLabel})</option>
+              <option value="random">Random (least-posted platform)</option>
+              {channels.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label}
                 </option>
               ))}
             </select>
             <p className="text-2xs text-mute mt-2">
-              config default: {config?.platform_target ?? "random"}
+              {channels.length > 0
+                ? "pick a channel, or random to spread content evenly"
+                : "no channel cached yet — refresh in the Auto Post settings"}
             </p>
           </div>
           <div className="flex items-center">
@@ -167,13 +176,13 @@ export function ManualPostModal({
         </div>
 
         <div className="mb-2">
-          <label className="block eyebrow mb-3">CAPTION</label>
+          <label className="block eyebrow mb-3">CAPTION (OPTIONAL OVERRIDE)</label>
           <textarea
             className="field-input min-h-[96px] resize-y"
             placeholder={
-              config?.caption
-                ? `global caption: ${config.caption.slice(0, 80)}${config.caption.length > 80 ? "…" : ""}`
-                : "no global caption configured — this post will have none"
+              config?.caption_mode === "selected"
+                ? `leave empty = the ${config.selected_caption_ids?.length ?? 0} selected caption(s), least-used first`
+                : "leave empty = the config caption policy (random, least-used first)"
             }
             value={caption}
             onChange={(e) => setCaption(e.target.value)}
@@ -181,7 +190,7 @@ export function ManualPostModal({
             maxLength={2200}
           />
           <p className="text-2xs text-mute mt-2">
-            empty = use the global caption · placeholders:{" "}
+            empty = config caption policy · placeholders:{" "}
             <span className="num">{"{{audio_name}}"}</span>{" "}
             <span className="num">{"{{video_url}}"}</span>
           </p>

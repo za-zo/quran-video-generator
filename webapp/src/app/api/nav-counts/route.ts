@@ -16,7 +16,7 @@ import { getDb } from "@/lib/mongo";
 export async function GET() {
   try {
     const db = await getDb();
-    const [audios, categories, videos, execs, outputs] = await Promise.all([
+    const [audios, categories, videos, execs, outputs, captions] = await Promise.all([
       db.collection("audios").countDocuments(),
       db.collection("categories").countDocuments(),
       db.collection("videos").countDocuments(),
@@ -25,11 +25,12 @@ export async function GET() {
       db
         .collection("execution_slices")
         .countDocuments({ status: "success", output: { $ne: null } }),
+      db.collection("captions").countDocuments(),
     ]);
-    return NextResponse.json({ audios, categories, videos, execs, outputs });
+    return NextResponse.json({ audios, categories, videos, execs, outputs, captions });
   } catch {
     return NextResponse.json(
-      { audios: 0, categories: 0, videos: 0, execs: 0, outputs: 0 },
+      { audios: 0, categories: 0, videos: 0, execs: 0, outputs: 0, captions: 0 },
       { status: 200 },
     );
   }
