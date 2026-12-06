@@ -3,26 +3,31 @@
  * immediately).
  *
  * Body: { use_defaults?: boolean  (default true),
- *         caption?: string,
  *         platform?: "" | "random" | <cached channel id>,
  *         category_mode?: "random" | "selected",
- *         selected_category_ids?: string[] }
+ *         selected_category_ids?: string[],
+ *         caption_mode?: "random" | "selected",
+ *         selected_caption_ids?: string[] }
  *
  *   use_defaults — true (the default): the run uses the Auto Post config
- *                  for BOTH the platform and the category policy (they are
- *                  snapshotted here so the execution is self-describing);
- *                  only the caption may still override.
- *                  false: the platform / category fields below replace the
- *                  config for this one run:
+ *                  for the platform, the category policy AND the caption
+ *                  policy (they are snapshotted here so the execution is
+ *                  self-describing).
+ *                  false: the fields below replace the config for this one
+ *                  run:
  *   platform      — "random" (least-posted platform) or the id of a channel
  *                  cached from Buffer (validated against the cache — no
  *                  API request).
  *   category_mode — "random": the worker rotates categories by least-posted
  *                  count; "selected": the same rotation restricted to
  *                  selected_category_ids (one id = always that category).
- *   caption       — optional manual override text. Empty/omitted = the
- *                  config caption policy applies (random least-used /
- *                  selected set), resolved by the worker at post time.
+ *   caption_mode  — "random": the least-used caption of the whole library;
+ *                  "selected": the same least-used rule restricted to
+ *                  selected_caption_ids (one id = always that caption).
+ *
+ * A caption can NEVER be typed by hand here: a non-empty `caption` body
+ * field is rejected. The caption text always comes from the caption
+ * library (/captions page) — create it there first, then select it.
  *
  * The post is ALWAYS published directly on the page (Buffer shareNow).
  * The route inserts an execution doc with kind "post" and status
@@ -36,9 +41,10 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { getDb } from "@/lib/mongo";
-import { stringifyIds, CATEGORY_MODES, type AutoPostConfigRaw, type BufferAccountRaw } from "@/lib/types";
+import { stringifyIds, CATEGORY_MODES, CAPTION_MODES, type AutoPostConfigRaw, type BufferAccountRaw } from "@/lib/types";
 
 const MAX_SELECTED_CATEGORIES = 200;
+const MAX_SELECTED_CAPTIONS = 200;
 
 function nowStamp(): string {
   const d = new Date();
@@ -60,14 +66,12 @@ export async function POST(req: NextRequest) {
 
   const fieldErrors: Record<string, string> = {};
 
-  // Optional caption override (empty = config caption policy applies).
-  let caption: string | null = null;
-  if (body?.caption !== undefined && body?.caption !== null) {
-    caption = String(body.caption ?? "");
-    if (caption.length > 2200) {
-      fieldErrors.caption = "caption must be 2200 characters or fewer";
-      caption = null;
-    }
+  // A caption can NEVER be typed by hand — the caption text always comes
+  // from the caption library (create it on /captions, then select it).
+  const rawCaption = String(body?.caption ?? "").trim();
+  if (rawCaption.length > 0) {
+    fieldErrors.caption =
+      "a caption cannot be typed manually — create it on the /captions page, then select it here";
   }
 
   if (Object.keys(fieldErrors).length > 0) {
@@ -185,6 +189,71 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // --- Caption policy resolution (snapshotted on the run) ------------------
+    // Same shape as the category policy: the body override applies only
+    // when the popup turned "use default config" off; otherwise the config
+    // policy is snapshotted so the execution is self-describing. A caption
+    // TEXT is never part of the params — only library caption ids.
+    let captionMode = "random";
+    let selectedCaptionIds: string[] = [];
+    const bodyCaptionMode = String(body?.caption_mode ?? "");
+    const captionOverride =
+      !useDefaults && (CAPTION_MODES as readonly string[]).includes(bodyCaptionMode);
+
+    if (!captionOverride) {
+      // Snapshot the config policy so the execution is self-describing.
+      captionMode = String(cfg?.caption_mode || "random");
+      if (!(CAPTION_MODES as readonly string[]).includes(captionMode)) {
+        captionMode = "random";
+      }
+      selectedCaptionIds = Array.isArray(cfg?.selected_caption_ids)
+        ? cfg.selected_caption_ids.map((id: any) => String(id))
+        : [];
+    } else {
+      captionMode = bodyCaptionMode;
+      if (Array.isArray(body?.selected_caption_ids)) {
+        const seen = new Set<string>();
+        for (const raw of body.selected_caption_ids) {
+          const id = String(raw);
+          if (seen.has(id)) {
+            fieldErrors.selected_caption_ids =
+              "a caption can only be selected once — remove the duplicate";
+            break;
+          }
+          seen.add(id);
+          if (!ObjectId.isValid(id)) {
+            fieldErrors.selected_caption_ids = `invalid caption id: ${id.slice(0, 24)}`;
+            break;
+          }
+          selectedCaptionIds.push(id);
+          if (selectedCaptionIds.length > MAX_SELECTED_CAPTIONS) {
+            fieldErrors.selected_caption_ids =
+              `at most ${MAX_SELECTED_CAPTIONS} captions can be selected`;
+            break;
+          }
+        }
+      }
+      if (!fieldErrors.selected_caption_ids && selectedCaptionIds.length > 0) {
+        const found = await db
+          .collection("captions")
+          .countDocuments({
+            _id: { $in: selectedCaptionIds.map((id) => new ObjectId(id)) },
+          });
+        if (found !== selectedCaptionIds.length) {
+          fieldErrors.selected_caption_ids =
+            "one or more selected captions no longer exist — refresh the page";
+        }
+      }
+      if (
+        captionMode === "selected" &&
+        selectedCaptionIds.length === 0 &&
+        !fieldErrors.selected_caption_ids
+      ) {
+        fieldErrors.selected_caption_ids =
+          "select at least one caption, or re-enable random caption";
+      }
+    }
+
     if (Object.keys(fieldErrors).length > 0) {
       return NextResponse.json(
         { error: "validation failed", fieldErrors },
@@ -192,7 +261,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const captionFinal = (caption ?? "") as string;
     // Direct publishing: always shareNow.
     const modeFinal = "now";
 
@@ -209,10 +277,13 @@ export async function POST(req: NextRequest) {
       github_run_id: label,
       params: {
         platform: platformFinal,
-        caption: captionFinal,
+        caption: "", // legacy field, always empty — captions come from the library
         post_mode: modeFinal,
         category_mode: categoryMode,
         selected_category_ids: selectedCategoryIds,
+        // Caption policy snapshot — never a caption text (see header).
+        caption_mode: captionMode,
+        selected_caption_ids: selectedCaptionIds,
       },
       created_at: now,
       started_at: null,

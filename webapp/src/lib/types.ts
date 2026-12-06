@@ -188,8 +188,12 @@ export type SchedulerConfigRaw = { _id: string; [key: string]: any };
 export interface PostRunParams {
   /** "random" or a Buffer channel id (resolved against the cached account). */
   platform: string;
-  /** Manual caption text override — empty = apply the config caption policy. */
-  caption: string;
+  /** Legacy field, always empty — a caption text can never be set by hand. */
+  caption?: string;
+  /** Caption policy: random (least-used of all) or a fixed selection. */
+  caption_mode: string;
+  /** Caption ids used when caption_mode = "selected". */
+  selected_caption_ids: string[];
   post_mode: PostMode;
   /** Which categories the video may come from ("random" | "selected"). */
   category_mode: string;
@@ -200,6 +204,8 @@ export interface PostRunParams {
 export const DEFAULT_POST_PARAMS: PostRunParams = {
   platform: "random",
   caption: "",
+  caption_mode: "random",
+  selected_caption_ids: [],
   post_mode: "now",
   category_mode: "random",
   selected_category_ids: [],

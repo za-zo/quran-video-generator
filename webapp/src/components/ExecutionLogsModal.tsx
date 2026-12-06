@@ -186,8 +186,16 @@ export function ExecutionLogsModal({
         },
         { label: "mode", value: postParams.post_mode || "now" },
       ];
-      if (postParams.caption)
-        chips.push({ label: "caption", value: postParams.caption.slice(0, 40) });
+      // Caption policy — never a caption text (captions come from the
+      // /captions library): random least-used, or a fixed selection.
+      if (postParams.caption_mode === "selected") {
+        chips.push({
+          label: "captions",
+          value: `${postParams.selected_caption_ids?.length ?? 0} selected`,
+        });
+      } else if (postParams.caption_mode) {
+        chips.push({ label: "captions", value: "random" });
+      }
       return chips;
     }
     if (!params) return [];

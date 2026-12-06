@@ -66,13 +66,18 @@ the personal API key can only list them, not connect them.
 
 Caption selection
 ------------------
-``caption_mode``:
+``caption_mode`` (``random`` | ``selected``) — resolved PER POST, with the
+same precedence everywhere: the params snapshot on the execution (written by
+the webapp's manual "Post now" popup) win over the saved config, and legacy
+executions without caption fields fall back to the config doc:
   * ``random`` (default) — every post uses the caption with the fewest usages
     so far (ties broken randomly), spreading captions evenly;
   * ``selected`` — same least-used rule but restricted to the captions in
-    ``selected_caption_ids``. A manual run may override the caption text.
-  There is NO built-in default caption anymore: when no caption is
-  available the post STOPS and nothing is published.
+    ``selected_caption_ids`` (one id = always that caption).
+A caption can NEVER be typed by hand: the caption text always comes from the
+caption library (``/captions`` page). Any legacy ``caption`` param text is
+ignored. There is NO built-in default caption anymore: when no caption is
+available the post STOPS and nothing is published.
 """
 
 from __future__ import annotations
@@ -393,7 +398,12 @@ class AutoPostWorker:
             trigger="auto",
             params={
                 "platform": cfg.get("platform_target") or "random",
-                "caption": "",  # caption policy is resolved at post time
+                # Caption policy snapshot — resolved at post time against
+                # the caption library (never a caption text).
+                "caption_mode": cfg.get("caption_mode") or "random",
+                "selected_caption_ids": [
+                    str(x) for x in (cfg.get("selected_caption_ids") or [])
+                ],
                 "post_mode": cfg.get("post_mode") or "now",
                 "category_mode": cfg.get("category_mode") or "random",
                 "selected_category_ids": [
@@ -429,7 +439,6 @@ class AutoPostWorker:
         mode = params.get("post_mode") or "now"
         if mode not in POST_MODES:
             mode = "now"
-        caption = str(params.get("caption") or "")[:MAX_CAPTION_CHARS]
         # Category policy ("random" least-posted rotation | "selected" ids).
         category_mode = str(params.get("category_mode") or "random").strip() or "random"
         if category_mode not in CATEGORY_MODES:
@@ -439,6 +448,32 @@ class AutoPostWorker:
             value = str(raw)
             if value and value not in selected_category_ids:
                 selected_category_ids.append(value)
+        # Caption policy ("random" least-used | "selected" ids). OPTIONAL:
+        # when the caller does not provide it the fields are omitted, so the
+        # post-time resolution falls back to the saved config (the webapp's
+        # manual route and the auto trigger always pass the policy snapshot
+        # explicitly). A caption TEXT is never stored: every caption comes
+        # from the /captions library (a legacy "caption" param is ignored).
+        params_out: dict[str, Any] = {
+            "platform": platform,
+            "caption": "",  # legacy field, always empty — the caption text
+                             # always comes from the library
+            "post_mode": mode,
+            "category_mode": category_mode,
+            "selected_category_ids": selected_category_ids,
+        }
+        raw_caption_mode = params.get("caption_mode")
+        if raw_caption_mode is not None:
+            caption_mode = str(raw_caption_mode).strip() or "random"
+            if caption_mode not in CAPTION_MODES:
+                caption_mode = "random"
+            selected_caption_ids: list[str] = []
+            for raw in (params.get("selected_caption_ids") or []):
+                value = str(raw)
+                if value and value not in selected_caption_ids:
+                    selected_caption_ids.append(value)
+            params_out["caption_mode"] = caption_mode
+            params_out["selected_caption_ids"] = selected_caption_ids
         oid = ObjectId()
         label = f"post-{utcnow():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"
         now = utcnow()
@@ -449,13 +484,7 @@ class AutoPostWorker:
             "trigger": trigger,
             "run_label": label,
             "github_run_id": label,
-            "params": {
-                "platform": platform,
-                "caption": caption,
-                "post_mode": mode,
-                "category_mode": category_mode,
-                "selected_category_ids": selected_category_ids,
-            },
+            "params": params_out,
             "created_at": now,
             "started_at": None,
             "completed_at": None,
@@ -639,14 +668,14 @@ class AutoPostWorker:
             f"{ts()}  [worker] channel: {posted_label} (id {channel['id']})",
         ])
 
-        # 4. Caption availability — checked BEFORE claiming a video so a
-        #    missing caption stops the post without touching any video.
-        #    There is no default caption anymore: no caption → no post.
-        override_caption = str(params.get("caption") or "").strip()
-        caption_doc: dict[str, Any] | None = None
-        if not override_caption:
-            if not self._caption_candidates(cfg):
-                raise _NoCaptionAvailable(self._no_caption_error(cfg))
+        # 4. Caption policy — resolved BEFORE claiming a video so a broken
+        #    or empty policy stops the post without touching any video.
+        #    There is no default caption and NO manual caption text anymore:
+        #    the caption always comes from the /captions library (any legacy
+        #    "caption" param text is ignored). No caption → no post.
+        caption_mode, caption_ids = self._caption_policy(params, cfg)
+        if not self._caption_candidates(caption_mode, caption_ids):
+            raise _NoCaptionAvailable(self._no_caption_error(caption_mode))
 
         # 5. Category policy → which categories the video may come from.
         #    Checked BEFORE claiming a video so a broken policy stops the
@@ -693,14 +722,11 @@ class AutoPostWorker:
             {"_id": oid}, {"$set": {"total_slices": 1}},
         )
 
-        # 7. Caption (manual override wins; else least-used caption from the
-        #    library — random across all captions or across the selected
-        #    ones). Placeholders are resolved against the claimed video.
-        if override_caption:
-            caption = self._resolve_caption(override_caption, slice_doc)
-        else:
-            caption_doc = self._pick_caption(cfg)
-            caption = self._resolve_caption(str(caption_doc.get("text") or ""), slice_doc)
+        # 7. Caption — the least-used caption from the library (random
+        #    across all captions or across the selected ones). Placeholders
+        #    are resolved against the claimed video.
+        caption_doc = self._pick_caption(caption_mode, caption_ids)
+        caption = self._resolve_caption(str(caption_doc.get("text") or ""), slice_doc)
         if not caption.strip():
             raise _NoCaptionAvailable(
                 "the picked caption resolved to an empty text — fix it on the /captions page"
@@ -775,11 +801,10 @@ class AutoPostWorker:
             }, "$unset": {"post_claim": ""}},
         )
         handle.claimed_slice_id = None
-        if caption_doc is not None:
-            self.captions.update_one(
-                {"_id": caption_doc["_id"]},
-                {"$inc": {"usage_count": 1}, "$set": {"last_used_at": now}},
-            )
+        self.captions.update_one(
+            {"_id": caption_doc["_id"]},
+            {"$inc": {"usage_count": 1}, "$set": {"last_used_at": now}},
+        )
         self.executions.update_one(
             {"_id": oid},
             {"$set": {"success_count": 1, "posted_platform": platform,
@@ -828,48 +853,83 @@ class AutoPostWorker:
 
     # --- Caption library ----------------------------------------------------------------
 
-    def _caption_filter(self, cfg: dict[str, Any]) -> dict[str, Any]:
+    def _caption_policy(
+        self, params: dict[str, Any], cfg: dict[str, Any]
+    ) -> tuple[str, list[ObjectId]]:
+        """Resolve the caption policy for one post.
+
+        Returns ``(mode, ids)``:
+
+        * ``("random", [])``    — the least-used caption across the whole
+          library;
+        * ``("selected", ids)`` — the same least-used rule restricted to
+          the given captions (one id = always that caption).
+
+        Params (written by the webapp / manual "Post now" popup) win over the
+        saved config; legacy executions without caption fields fall back to
+        the config doc. Invalid / duplicate ids are dropped. A caption TEXT
+        is never part of the policy — captions only come from the library.
+        """
+        mode = str(params.get("caption_mode") or cfg.get("caption_mode") or "random")
+        if mode not in CAPTION_MODES:
+            mode = "random"
+        if mode != "selected":
+            return "random", []
+        raw = params.get("selected_caption_ids")
+        if raw is None:
+            raw = cfg.get("selected_caption_ids")
+        ids: list[ObjectId] = []
+        seen: set[str] = set()
+        for item in (raw or []):
+            try:
+                oid = ObjectId(str(item))
+            except Exception:
+                continue
+            if str(oid) not in seen:
+                seen.add(str(oid))
+                ids.append(oid)
+        return "selected", ids
+
+    def _caption_filter(self, mode: str, ids: list[ObjectId]) -> dict[str, Any]:
         """Mongo filter for the captions a post may draw from.
 
         * caption_mode "random"   → every caption in the library;
-        * caption_mode "selected" → only the captions the operator selected
-          in the config (unknown ids simply match nothing).
+        * caption_mode "selected" → only the selected captions (unknown
+          ids simply match nothing).
         """
-        if str(cfg.get("caption_mode") or "random") == "selected":
-            ids = []
-            for raw in (cfg.get("selected_caption_ids") or []):
-                try:
-                    ids.append(ObjectId(str(raw)))
-                except Exception:
-                    continue
-            return {"_id": {"$in": ids}} if ids else {"_id": {"$in": []}}
+        if mode == "selected":
+            return {"_id": {"$in": ids}}
         return {}
 
-    def _caption_candidates(self, cfg: dict[str, Any]) -> list[dict[str, Any]]:
-        """The captions available for the next post (per the config policy)."""
+    def _caption_candidates(
+        self, mode: str, ids: list[ObjectId]
+    ) -> list[dict[str, Any]]:
+        """The captions available for the next post (per the policy)."""
         try:
-            return list(self.captions.find(self._caption_filter(cfg)))
+            return list(self.captions.find(self._caption_filter(mode, ids)))
         except Exception:
             return []
 
     @staticmethod
-    def _no_caption_error(cfg: dict[str, Any]) -> str:
-        mode = str(cfg.get("caption_mode") or "random")
+    def _no_caption_error(mode: str) -> str:
         if mode == "selected":
             return (
                 "no caption selected (or the selected captions no longer exist) — "
-                "pick captions in the Auto Post settings or switch back to random"
+                "pick captions on the /captions page, in the Auto Post settings or "
+                "in the manual post popup, or switch back to random"
             )
         return (
             "the caption library is empty — create captions on the /captions page "
             "before posting (no caption = no post, by design)"
         )
 
-    def _pick_caption(self, cfg: dict[str, Any]) -> dict[str, Any]:
+    def _pick_caption(
+        self, mode: str, ids: list[ObjectId]
+    ) -> dict[str, Any]:
         """Pick the caption with the fewest usages (ties broken randomly)."""
-        candidates = self._caption_candidates(cfg)
+        candidates = self._caption_candidates(mode, ids)
         if not candidates:
-            raise _NoCaptionAvailable(self._no_caption_error(cfg))
+            raise _NoCaptionAvailable(self._no_caption_error(mode))
         return min(
             candidates,
             key=lambda c: (int(c.get("usage_count") or 0), random.random()),

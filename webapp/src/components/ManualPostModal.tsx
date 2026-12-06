@@ -5,35 +5,44 @@
  *
  * A single toggle at the top simplifies the whole popup:
  *
- *   USE DEFAULT CONFIG (ON by default) — the run takes the platform AND
- *   the category policy straight from the Auto Post settings; only the
- *   caption may still be overridden below.
+ *   USE DEFAULT CONFIG (ON by default) — the run takes the platform, the
+ *   category policy AND the caption policy straight from the Auto Post
+ *   settings.
  *
- *   OFF — the two config sections appear and can override the defaults
+ *   OFF — the three config sections appear and can override the defaults
  *   for this one run:
  *     - PLATFORM: "random" (least-posted platform) or one of the channels
  *       CACHED from Buffer ("TikTok - Coran TikTok") — no API request is
  *       spent to fill this list;
  *     - CATEGORIES: "random + min usage" (the least-posted category that
  *       still has an eligible video) or a hand-picked selection (same
- *       rotation, restricted to the selection; one pick = always it).
+ *       rotation, restricted to the selection; one pick = always it);
+ *     - CAPTIONS: "random + min usage" (the least-used caption of the
+ *       whole library) or a hand-picked selection (same least-used rule,
+ *       restricted to the selection).
  *
- * The caption is ALWAYS an optional override: empty = the config caption
- * policy applies (random least-used / selected captions), resolved by the
- * worker at post time. The post is ALWAYS published directly on the page
- * (Buffer shareNow).
+ * A caption can NEVER be typed by hand in this popup: the caption text
+ * always comes from the caption library managed on the /captions page.
+ * Want to use a caption? Create it there first, then select it here.
+ *
+ * The post is ALWAYS published directly on the page (Buffer shareNow).
  *
  * On success the modal closes and the caller opens the live logs popup,
  * where the new post execution pops in (SSE) as the worker picks it up.
  */
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import type { AutoPostStatus } from "@/lib/types";
 import { Toggle } from "@/components/Toggle";
 import {
   CategoryPicker,
   type SelectedCategory,
 } from "@/components/CategoryPicker";
+import {
+  CaptionPicker,
+  type SelectedCaption,
+} from "@/components/CaptionPicker";
 
 export type ChannelOption = { id: string; label: string };
 
@@ -57,7 +66,10 @@ export function ManualPostModal({
   const [platform, setPlatform] = useState("random");
   const [randomCategory, setRandomCategory] = useState(true);
   const [selectedCategories, setSelectedCategories] = useState<SelectedCategory[]>([]);
-  const [caption, setCaption] = useState("");
+  // Caption policy — same shape as the category policy. A caption can
+  // never be typed here: pick from the library (created on /captions).
+  const [randomCaption, setRandomCaption] = useState(true);
+  const [selectedCaptions, setSelectedCaptions] = useState<SelectedCaption[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -71,9 +83,15 @@ export function ManualPostModal({
     config?.category_mode === "selected"
       ? `${config.selected_categories?.length ?? 0} selected categor${(config.selected_categories?.length ?? 0) === 1 ? "y" : "ies"}`
       : "random (least-posted category)";
+  const defaultCaptionsLabel =
+    config?.caption_mode === "selected"
+      ? `${config.selected_captions?.length ?? 0} selected caption${(config.selected_captions?.length ?? 0) === 1 ? "" : "s"}`
+      : "random (least-used caption)";
 
   // Category names for the default summary chips.
   const defaultCategoryNames = (config?.selected_categories ?? []).map((c) => c.name);
+  // Caption names for the default summary chips.
+  const defaultCaptionNames = (config?.selected_captions ?? []).map((c) => c.name);
 
   useEffect(() => {
     if (open) {
@@ -81,7 +99,8 @@ export function ManualPostModal({
       setPlatform("random");
       setRandomCategory(true);
       setSelectedCategories([]);
-      setCaption("");
+      setRandomCaption(true);
+      setSelectedCaptions([]);
       setError(null);
     }
   }, [open]);
@@ -99,8 +118,13 @@ export function ManualPostModal({
 
   /** Client-side guard mirroring the server validation. */
   function validate(): string | null {
-    if (!useDefaults && !randomCategory && selectedCategories.length === 0) {
-      return "select at least one category, or re-enable random category";
+    if (!useDefaults) {
+      if (!randomCategory && selectedCategories.length === 0) {
+        return "select at least one category, or re-enable random category";
+      }
+      if (!randomCaption && selectedCaptions.length === 0) {
+        return "select at least one caption, or re-enable random caption";
+      }
     }
     return null;
   }
@@ -115,14 +139,11 @@ export function ManualPostModal({
     setSubmitting(true);
     try {
       const body: Record<string, unknown> = {
-        // The platform + category policy toggle.
+        // The platform + category + caption policy toggle.
         use_defaults: useDefaults,
         // Always publish DIRECTLY (shareNow) — the user requirement: videos
         // go live on the page immediately, never scheduled for a later date.
         post_mode: "now",
-        // caption: always send — empty string means "apply the config caption
-        // policy" (random least-used / the selected captions).
-        caption: caption.trim(),
       };
       if (!useDefaults) {
         body.platform = platform || "random";
@@ -130,6 +151,12 @@ export function ManualPostModal({
         body.selected_category_ids = randomCategory
           ? []
           : selectedCategories.map((c) => c._id);
+        // Caption policy — NEVER a caption text: the caption always comes
+        // from the /captions library (create it there, then select it).
+        body.caption_mode = randomCaption ? "random" : "selected";
+        body.selected_caption_ids = randomCaption
+          ? []
+          : selectedCaptions.map((c) => c._id);
       }
 
       const res = await fetch("/api/auto-post/run-now", {
@@ -191,8 +218,9 @@ export function ManualPostModal({
             <div>
               <div className="eyebrow mb-1">USE DEFAULT CONFIG</div>
               <p className="text-2xs text-mute">
-                ON = this run uses the platform and the category policy from
-                the Auto Post settings. OFF = pick them for this run only.
+                ON = this run uses the platform, the category policy and the
+                caption policy from the Auto Post settings. OFF = pick them
+                for this run only.
               </p>
             </div>
             <Toggle
@@ -237,6 +265,28 @@ export function ManualPostModal({
                   )}
                 </span>
               </div>
+              <div className="flex items-baseline gap-2.5">
+                <span className="text-2xs text-mute font-mono uppercase tracking-wide-2 shrink-0 w-20">
+                  captions
+                </span>
+                <span
+                  className="text-sm text-ink truncate"
+                  title={
+                    config?.caption_mode === "selected"
+                      ? defaultCaptionNames.join(", ")
+                      : undefined
+                  }
+                >
+                  {defaultCaptionsLabel}
+                  {config?.caption_mode === "selected" && defaultCaptionNames.length > 0 && (
+                    <span className="text-mute">
+                      {" "}
+                      — {defaultCaptionNames.slice(0, 3).join(", ")}
+                      {defaultCaptionNames.length > 3 ? "…" : ""}
+                    </span>
+                  )}
+                </span>
+              </div>
               {config?.category_mode === "selected" &&
                 (config.selected_categories?.length ?? 0) === 0 && (
                   <p className="text-2xs text-warn font-mono mt-2">
@@ -245,11 +295,25 @@ export function ManualPostModal({
                     pick one.
                   </p>
                 )}
+              {config?.caption_mode === "selected" &&
+                (config.selected_captions?.length ?? 0) === 0 && (
+                  <p className="text-2xs text-warn font-mono mt-2">
+                    ⚠ the default config has no caption selected — this post
+                    will stop (no caption = no post). Turn the toggle off to
+                    pick one.
+                  </p>
+                )}
+              {config?.captions_count === 0 && (
+                <p className="text-2xs text-warn font-mono mt-2">
+                  ⚠ the caption library is empty — create captions on the
+                  /captions page first (no caption = no post).
+                </p>
+              )}
             </div>
           )}
         </div>
 
-        {/* The two override configs — only when the toggle is OFF. */}
+        {/* The three override configs — only when the toggle is OFF. */}
         {!useDefaults && (
           <div className="space-y-6 mb-2">
             <div>
@@ -320,29 +384,74 @@ export function ManualPostModal({
                 </div>
               </div>
             </div>
+
+            {/* Caption policy — same shape as the category policy. The
+                caption text is NEVER typed here: it always comes from the
+                caption library managed on /captions. */}
+            <div className="hairline-t pt-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4">
+                <div>
+                  <div className="eyebrow mb-3">RANDOM CAPTION (LEAST-USED FIRST)</div>
+                  <Toggle
+                    on={randomCaption}
+                    onToggle={(next) => {
+                      setError(null);
+                      setRandomCaption(next);
+                    }}
+                    disabled={submitting}
+                  />
+                  <p className="text-2xs text-mute mt-3">
+                    ON = the worker takes the caption with the fewest usages
+                    from the whole library. OFF = post only with the captions
+                    you pick →
+                  </p>
+                  <p className="text-2xs text-mute mt-2">
+                    captions are managed on the{" "}
+                    <Link href="/captions" className="quiet-link">
+                      /captions
+                    </Link>{" "}
+                    page · {config?.captions_count ?? 0} caption(s) in the
+                    library
+                  </p>
+                </div>
+                <div>
+                  {!randomCaption ? (
+                    <>
+                      <div className="eyebrow mb-3">CAPTIONS TO USE (LEAST-USED FIRST)</div>
+                      <CaptionPicker
+                        selected={selectedCaptions}
+                        onChange={(next) => {
+                          setError(null);
+                          setSelectedCaptions(next);
+                        }}
+                        disabled={submitting}
+                      />
+                      <p className="text-2xs text-mute mt-3">
+                        one caption = always that one · several = the
+                        least-used of them. A caption cannot be typed here —
+                        create it on /captions first, then select it.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <div className="eyebrow mb-3">CAPTIONS TO USE</div>
+                      <p className="text-sm text-mute italic">
+                        disable random caption to pick specific captions.
+                      </p>
+                    </>
+                  )}
+                </div>
+              </div>
+              {(config?.captions_count ?? 0) === 0 && (
+                <p className="text-2xs text-warn font-mono mt-4">
+                  ⚠ the caption library is empty — every post will stop until
+                  you create at least one caption on the /captions page (no
+                  caption = no post).
+                </p>
+              )}
+            </div>
           </div>
         )}
-
-        <div className="mt-6">
-          <label className="block eyebrow mb-3">CAPTION (OPTIONAL OVERRIDE)</label>
-          <textarea
-            className="field-input min-h-[96px] resize-y"
-            placeholder={
-              config?.caption_mode === "selected"
-                ? `leave empty = the ${config.selected_caption_ids?.length ?? 0} selected caption(s), least-used first`
-                : "leave empty = the config caption policy (random, least-used first)"
-            }
-            value={caption}
-            onChange={(e) => setCaption(e.target.value)}
-            disabled={submitting}
-            maxLength={2200}
-          />
-          <p className="text-2xs text-mute mt-2">
-            empty = config caption policy · placeholders:{" "}
-            <span className="num">{"{{audio_name}}"}</span>{" "}
-            <span className="num">{"{{video_url}}"}</span>
-          </p>
-        </div>
 
         <div className="min-h-[1.5rem] mt-2">
           {error && (

@@ -185,13 +185,18 @@ def make_slice(db, *, posted_in=None, posted_platform=None, bad=False,
     return oid
 
 
-def queue_post(worker, *, platform="random", caption="", post_mode="now",
-               category_mode=None, selected_category_ids=None):
-    params: dict = {"platform": platform, "caption": caption, "post_mode": post_mode}
+def queue_post(worker, *, platform="random", post_mode="now",
+               category_mode=None, selected_category_ids=None,
+               caption_mode=None, selected_caption_ids=None):
+    params: dict = {"platform": platform, "post_mode": post_mode}
     if category_mode is not None:
         params["category_mode"] = category_mode
     if selected_category_ids is not None:
         params["selected_category_ids"] = selected_category_ids
+    if caption_mode is not None:
+        params["caption_mode"] = caption_mode
+    if selected_caption_ids is not None:
+        params["selected_caption_ids"] = selected_caption_ids
     return worker._queue_execution(
         trigger="manual",
         params=params,
@@ -335,7 +340,7 @@ def test_post_success_marks_video_posted(worker, db):
     seed_account_cache(db)
     make_caption(db, "c1", "Ya Allah {{audio_name}}")
     slice_id = make_slice(db, name="Al-Kahf")
-    doc = queue_post(worker, platform="ch-tt", caption="{{audio_name}} #coran")
+    doc = queue_post(worker, platform="ch-tt")
     worker.tick()
     final = wait_final(db, str(doc["_id"]))
     assert final["status"] == "success", final.get("error_message")
@@ -349,7 +354,9 @@ def test_post_success_marks_video_posted(worker, db):
     assert final["posted_in"] == "TikTok - Coran TikTok"
     client = FakeBufferClient.instances[-1]
     assert client.create_calls[0]["channel_id"] == "ch-tt"
-    assert client.create_calls[0]["text"] == "Al-Kahf #coran"
+    # the caption comes from the library, placeholders resolved against
+    # the claimed video's audio name
+    assert client.create_calls[0]["text"] == "Ya Allah Al-Kahf"
     assert client.create_calls[0]["mode"] == "now"
     assert client.create_calls[0]["service"] == "tiktok"
     # request name carries the "Platform - Account" label
@@ -601,18 +608,56 @@ def test_no_captions_in_selected_mode_stops_posting(worker, db):
     assert "caption" in (final.get("error_message") or "")
 
 
-def test_manual_caption_override_bypasses_the_library(worker, db):
-    """A manual run with its own caption text posts even when the library is
-    empty, and does not bump any usage counter."""
-    configure(db)
+def test_manual_caption_policy_overrides_the_config(worker, db):
+    """A manual run with its own caption selection wins over the saved
+    config: only the captions selected in the popup are eligible."""
+    caption_a = make_caption(db, "a", "from config A", usage=0)
+    caption_b = make_caption(db, "b", "picked in the popup B", usage=0)
+    # config points at A, the manual run picks B instead
+    configure(db, caption_mode="selected", selected_caption_ids=[str(caption_a)])
     seed_account_cache(db)
-    make_slice(db)  # NOTE: no captions in the library at all
-    doc = queue_post(worker, platform="ch-tt", caption="custom caption {{audio_name}}")
+    make_slice(db)
+    doc = queue_post(
+        worker,
+        platform="ch-tt",
+        caption_mode="selected",
+        selected_caption_ids=[str(caption_b)],
+    )
     worker.tick()
     final = wait_final(db, str(doc["_id"]))
     assert final["status"] == "success", final.get("error_message")
     client = FakeBufferClient.instances[-1]
-    assert client.create_calls[0]["text"] == "custom caption Sourate 1"
+    assert client.create_calls[0]["text"] == "picked in the popup B"
+    # only the caption actually used is counted
+    assert db["captions"].find_one({"_id": caption_b})["usage_count"] == 1
+    assert db["captions"].find_one({"_id": caption_a})["usage_count"] == 0
+
+
+def test_legacy_manual_caption_text_is_ignored(worker, db):
+    """A legacy queued doc carrying a manual caption TEXT must NOT bypass
+    the library: with an empty library the post fails (no caption = no
+    post), no video is claimed, no Buffer request is spent."""
+    configure(db)
+    seed_account_cache(db)
+    make_slice(db)  # NOTE: no captions in the library at all
+    doc = worker._queue_execution(
+        trigger="manual",
+        params={
+            "platform": "ch-tt",
+            "caption": "custom caption typed by hand {{audio_name}}",
+            "post_mode": "now",
+        },
+    )
+    # the legacy text is stripped from the queued doc's params
+    assert doc["params"]["caption"] == ""
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "failed"
+    assert "caption" in (final.get("error_message") or "")
+    # nothing claimed, nothing uploaded
+    assert db["execution_slices"].find_one({"post_claim": {"$exists": True}}) is None
+    client = FakeBufferClient.instances[-1]
+    assert client.calls == []
 
 
 # --- Category policy (random least-posted / selected) ---------------------------

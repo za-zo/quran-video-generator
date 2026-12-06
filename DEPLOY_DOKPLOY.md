@@ -153,12 +153,20 @@ deleted also stops — the same rules as captions.
 
 **Manual post popup** — simplified with a single toggle at the top:
 
-- **Use default config** (default ON): the run reuses the platform and the
-  category policy from the Auto Post settings — the popup just shows what
-  will be used, and only the caption can still be overridden;
-- OFF: the two per-run configs appear — **Platform** (random or a cached
-  channel) and **Categories** (random + min usage, or a hand-picked
-  selection with the same searchable picker) — then **Post now**.
+- **Use default config** (default ON): the run reuses the platform, the
+  category policy AND the caption policy from the Auto Post settings — the
+  popup just shows what will be used;
+- OFF: the three per-run configs appear — **Platform** (random or a cached
+  channel), **Categories** (random + min usage, or a hand-picked selection
+  with the same searchable picker) and **Captions** (random + min usage, or
+  a hand-picked selection with the same searchable picker) — then **Post
+  now**.
+
+**A caption can never be typed by hand, not even in the manual popup**: the
+caption text always comes from the caption library. Want to use a caption?
+Create it on the /captions page first, then select it (in the settings or
+in the popup). Any legacy `caption` text sent to the API is rejected, and
+the worker always picks from the library.
 
 **How a post executes** (watch it live in the popup, same as a run):
 
