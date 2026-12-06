@@ -79,6 +79,15 @@ WATCHDOG_STALE_SECONDS = 180    # running post without a live handle → failed
 CHANNELS_CACHE_TTL = 300.0      # seconds to remember the Buffer channel list
 MAX_CAPTION_CHARS = 2200        # keep captions within platform limits
 
+# Used when neither the manual run nor the config defines a caption, so a
+# published Quran video always carries a fitting caption (validated against
+# the live Buffer API during the end-to-end post test).
+DEFAULT_CAPTION = (
+    "Take a moment to listen — the Quran is a reminder for every heart 🤲\n"
+    "Share it with someone who needs it today.\n\n"
+    "#quran #quranrecitation #islam #muslim #islamicreminder #quranvibes"
+)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "_id": CONFIG_ID,
     "enabled": False,
@@ -250,6 +259,12 @@ class AutoPostWorker:
             self.config.update_one({"_id": CONFIG_ID}, {"$set": {"platform_target": "random"}})
             doc["platform_target"] = "random"
         if doc.get("post_mode") not in POST_MODES:
+            self.config.update_one({"_id": CONFIG_ID}, {"$set": {"post_mode": "now"}})
+            doc["post_mode"] = "now"
+        # Direct publishing only: queue/draft were removed from the UI, so
+        # any legacy value still stored in the DB is normalized to "now" —
+        # every post must go live on the page immediately (shareNow).
+        if doc.get("post_mode") != "now":
             self.config.update_one({"_id": CONFIG_ID}, {"$set": {"post_mode": "now"}})
             doc["post_mode"] = "now"
         return doc
@@ -513,10 +528,12 @@ class AutoPostWorker:
         )
 
         # 6. Caption (manual override → config global; placeholders resolved).
+        #    An empty caption everywhere falls back to DEFAULT_CAPTION so the
+        #    published video always carries a fitting Quran caption.
         caption = self._resolve_caption(
             str(params.get("caption") or "").strip() or str(cfg.get("caption") or ""),
             slice_doc,
-        )
+        ) or DEFAULT_CAPTION
         if caption:
             self._append_logs(execution_id, [f"{ts()}  [worker] caption: {caption[:160]}"])
 
@@ -547,11 +564,14 @@ class AutoPostWorker:
         ])
         handle.check_alive()
 
-        # 8. Create the post.
+        # 8. Create the post — published DIRECTLY on the page (shareNow);
+        #    the service drives Buffer's required per-platform metadata
+        #    (Instagram rejects posts without metadata.instagram.type).
         post = client.create_post(
             channel_id=channel["id"],
             text=caption,
             video_asset_id=asset_id,
+            service=str(channel.get("service") or ""),
             mode=params.get("post_mode") or cfg.get("post_mode") or "now",
         )
         post_id = str(post.get("id") or "")

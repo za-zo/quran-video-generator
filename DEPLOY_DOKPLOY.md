@@ -118,8 +118,8 @@ and publishes them for you through **Buffer** — no more manual posting.
 | Interval | 60 min | time between two scheduled posts |
 | Max posts at once | 1 | parallel post executions |
 | Platform | random | `tiktok` / `instagram` / `facebook` / **random** = each post goes to the platform with the fewest posts so far (even spread) |
-| Scheduling | now | `now` = publish immediately · `queue` = Buffer's posting queue · `draft` = save as draft in Buffer |
-| Global caption | — | used by every post; supports `{{audio_name}}` and `{{video_url}}` placeholders; “Post now” can override it per run |
+| Publishing | now | every post is published **directly on the page, immediately** (Buffer `shareNow`) — never added to a queue, never scheduled for a later date |
+| Global caption | — | used by every post; supports `{{audio_name}}` and `{{video_url}}` placeholders; “Post now” can override it per run; when empty everywhere a sensible Quran caption is used |
 
 **How a post executes** (watch it live in the popup, same as a run):
 
@@ -130,18 +130,21 @@ and publishes them for you through **Buffer** — no more manual posting.
    video — and marks it claimed;
 3. it uploads the MP4 to Buffer from its Cloudinary URL and waits for
    processing;
-4. it creates the post; on success the video is marked as **posted**
-   (`posted_in` + platform on the /outputs page), on failure the claim is
-   released so a later post can retry it.
+4. it creates the post **with `mode: shareNow` so it goes live on the
+   page right away**, plus the per-platform metadata Buffer requires
+   (Instagram reels need `metadata.instagram.type`); on success the video
+   is marked as **posted** (`posted_in` + platform on the /outputs page),
+   on failure the claim is released so a later post can retry it.
 
 Notes:
-- Buffer's **free plan** limits the queue to 10 scheduled posts per
-  channel — with the default `now` mode posts publish immediately and
-  never pile up.
+- Posts publish **immediately** on the page (Buffer `shareNow`) — nothing
+  is ever queued or scheduled for a later date, so Buffer's free-plan
+  limit of 10 scheduled posts per channel never applies.
 - Posts appear in **Executions** with the `posts` type filter, with the
   same live logs, cancel, date filters and pagination as runs.
-- Prefer a dry run? Set Scheduling to `draft` first, check the drafts in
-  Buffer, then switch to `now`.
+- Verified end to end against the live API: connection test, channel
+  listing, URL upload and a real `shareNow` post (Instagram reel) all
+  confirmed working.
 
 ---
 

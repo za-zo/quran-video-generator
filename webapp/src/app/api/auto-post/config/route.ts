@@ -171,10 +171,13 @@ export async function PUT(req: NextRequest) {
     fieldErrors.platform_target = `platform must be one of: ${PLATFORM_TARGETS.join(", ")}`;
   }
 
-  const postMode = String(body?.post_mode ?? "now");
-  if (!(POST_MODES as readonly string[]).includes(postMode)) {
-    fieldErrors.post_mode = `post mode must be one of: ${POST_MODES.join(", ")}`;
-  }
+  // Direct publishing only: the UI no longer offers queue / draft — every
+  // post goes live on the page immediately (Buffer shareNow). A legacy
+  // value coming from an old client is normalized to "now" instead of being
+  // rejected, so posts can never be silently scheduled.
+  const postMode = POST_MODES.includes(String(body?.post_mode) as PostMode)
+    ? (String(body?.post_mode) as PostMode)
+    : "now";
 
   let caption = String(body?.caption ?? "");
   if (caption.length > MAX_CAPTION_CHARS) {

@@ -8,6 +8,11 @@ API summary (see https://developers.buffer.com):
   * GraphQL endpoint  : POST https://api.buffer.com
   * Auth              : ``Authorization: Bearer <personal API key>``
                         (created at publish.buffer.com → Settings → API)
+  * Custom scalars    : ids use dedicated scalar types — variables must be
+                        declared with them, NOT ``ID!``: ``OrganizationId``,
+                        ``AssetId``, ``ChannelId``… (a plain ``ID!``
+                        variable fails validation with "used in position
+                        expecting type …").
   * Uploads           : POST https://uploads.buffer.com/uploads/url
                         (Buffer downloads the file from a public URL and
                         returns an asset object; videos must be attached to
@@ -16,6 +21,10 @@ API summary (see https://developers.buffer.com):
                         ``schedulingType`` (automatic|notification) +
                         ``mode`` (shareNow|addToQueue|customScheduled),
                         ``dueAt`` (ISO 8601 UTC) and ``saveToDraft``.
+                        Instagram REQUIRES ``metadata.instagram.type``
+                        (post|story|reel) — vertical videos post as reels.
+                        Facebook takes an optional ``metadata.facebook.type``
+                        (post|reel|story); TikTok needs no metadata.
 
 The client is intentionally dependency-light (``requests`` only) and raises
 ``BufferAPIError`` with an operator-readable message on every failure path:
@@ -144,7 +153,7 @@ class BufferClient:
     """
 
     CHANNELS_QUERY = """
-        query GetChannels($organizationId: ID!) {
+        query GetChannels($organizationId: OrganizationId!) {
           channels(input: { organizationId: $organizationId }) {
             id
             name
@@ -155,7 +164,7 @@ class BufferClient:
     """
 
     ASSETS_QUERY = """
-        query GetAssets($organizationId: ID!, $ids: [ID!]!) {
+        query GetAssets($organizationId: OrganizationId!, $ids: [AssetId!]!) {
           assets(input: { organizationId: $organizationId, ids: $ids }) {
             edges { node { id status type } }
           }
@@ -288,21 +297,39 @@ class BufferClient:
         }
     """
 
+    # Post types Buffer requires per platform for vertical (9:16) videos.
+    # Instagram REJECTS a post without ``metadata.instagram.type`` —
+    # "Instagram posts require a type (post, story, or reel)" — and reels
+    # are the native format for 1080x1920 videos.
+    _REEL_POST_TYPES = {
+        "instagram": {"type": "reel", "shouldShareToFeed": True},
+        "facebook": {"type": "reel"},
+    }
+
     def create_post(
         self,
         *,
         channel_id: str,
         text: str,
         video_asset_id: str,
+        service: str = "",
         mode: str = "now",
         due_at: str | None = None,
     ) -> dict[str, Any]:
         """Create a video post; return the Buffer post (``id`` / ``dueAt``).
 
+        ``service`` is the channel's platform (``tiktok`` / ``instagram`` /
+        ``facebook``) — it drives the required platform metadata:
+          * instagram → ``metadata.instagram`` ``{type: "reel",
+            shouldShareToFeed: true}`` (mandatory, validated against the
+            live API)
+          * facebook  → ``metadata.facebook`` ``{type: "reel"}``
+          * tiktok   → no metadata needed
+
         ``mode`` mapping (config value → Buffer input):
-          * ``now``   → mode ``shareNow`` (publish immediately); falls back
-                         to ``customScheduled`` with ``dueAt``=now if the
-                         schema rejects ``shareNow``
+          * ``now``   → mode ``shareNow`` (publish IMMEDIATELY on the page);
+                        falls back to ``customScheduled`` with ``dueAt``=now
+                        if the schema ever rejects ``shareNow``
           * ``queue``  → mode ``addToQueue``
           * ``draft``  → mode ``addToQueue`` + ``saveToDraft: true``
         """
@@ -312,6 +339,9 @@ class BufferClient:
             "schedulingType": "automatic",
             "assets": [{"video": {"id": video_asset_id}}],
         }
+        platform_meta = self._REEL_POST_TYPES.get((service or "").lower())
+        if platform_meta is not None:
+            post_input["metadata"] = {service.lower(): platform_meta}
         if mode == "now":
             post_input["mode"] = "shareNow"
         elif mode == "draft":

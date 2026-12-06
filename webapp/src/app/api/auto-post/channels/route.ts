@@ -22,8 +22,11 @@ import {
 const BUFFER_API = "https://api.buffer.com";
 const REQUEST_TIMEOUT_MS = 15_000;
 
+// NOTE: Buffer ids use dedicated GraphQL scalar types — a variable declared
+// as `ID!` fails validation with "… used in position expecting type
+// OrganizationId!". Declared correctly, validated against the live API.
 const ORGS_QUERY = `query GetOrganizations { account { organizations { id name } } }`;
-const CHANNELS_QUERY = `query GetChannels($organizationId: ID!) {
+const CHANNELS_QUERY = `query GetChannels($organizationId: OrganizationId!) {
   channels(input: { organizationId: $organizationId }) { id name service type }
 }`;
 

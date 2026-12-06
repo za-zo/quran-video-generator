@@ -5,14 +5,15 @@
  *
  * Fields are pre-filled with the auto-post config defaults (the same
  * values every scheduled post uses). Empty caption = use the global
- * config caption; platform / mode "config" = use the config value.
+ * config caption; platform "config" = use the config value.
+ * The post is ALWAYS published directly on the page (Buffer shareNow).
  *
  * On success the modal closes and the caller opens the live logs popup,
  * where the new post execution pops in (SSE) as the worker picks it up.
  */
 
 import { useEffect, useState } from "react";
-import type { AutoPostStatus, PlatformTarget, PostMode } from "@/lib/types";
+import type { AutoPostStatus, PlatformTarget } from "@/lib/types";
 
 const PLATFORM_OPTIONS: { label: string; value: string }[] = [
   { label: "Config default", value: "" },
@@ -20,13 +21,6 @@ const PLATFORM_OPTIONS: { label: string; value: string }[] = [
   { label: "TikTok", value: "tiktok" },
   { label: "Instagram", value: "instagram" },
   { label: "Facebook", value: "facebook" },
-];
-
-const MODE_OPTIONS: { label: string; value: string }[] = [
-  { label: "Config default", value: "" },
-  { label: "Publish now", value: "now" },
-  { label: "Add to Buffer queue", value: "queue" },
-  { label: "Save as draft", value: "draft" },
 ];
 
 export function ManualPostModal({
@@ -43,14 +37,12 @@ export function ManualPostModal({
 }) {
   const [platform, setPlatform] = useState("");
   const [caption, setCaption] = useState("");
-  const [postMode, setPostMode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setPlatform("");
-      setPostMode("");
       setCaption("");
       setError(null);
     }
@@ -73,7 +65,9 @@ export function ManualPostModal({
     try {
       const body: Record<string, unknown> = {};
       if (platform) body.platform = platform;
-      if (postMode) body.post_mode = postMode;
+      // Always publish DIRECTLY (shareNow) — the user requirement: videos
+      // go live on the page immediately, never scheduled for a later date.
+      body.post_mode = "now";
       // caption: always send — empty string means "use the config caption"
       body.caption = caption.trim();
 
@@ -127,8 +121,8 @@ export function ManualPostModal({
         </div>
         <p className="text-sm text-mute mb-8">
           The worker picks a random unposted, non-bad video, uploads it to
-          Buffer and creates the post. Empty caption = the global caption in
-          the settings.
+          Buffer and publishes it DIRECTLY on the page (share now). Empty
+          caption = the global caption in the settings.
         </p>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-2 mb-6">
@@ -153,24 +147,22 @@ export function ManualPostModal({
               config default: {config?.platform_target ?? "random"}
             </p>
           </div>
-          <div>
-            <label className="block eyebrow mb-3">SCHEDULING</label>
-            <select
-              className="field-input"
-              value={postMode}
-              onChange={(e) => setPostMode(e.target.value)}
-              disabled={submitting}
-            >
-              {MODE_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                  {o.value === "" && config?.post_mode ? ` (${config.post_mode})` : ""}
-                </option>
-              ))}
-            </select>
-            <p className="text-2xs text-mute mt-2">
-              config default: {config?.post_mode ?? "now"}
-            </p>
+          <div className="flex items-center">
+            <div className="w-full">
+              <div className="flex items-center gap-2.5">
+                <span
+                  className="inline-block w-1.5 h-1.5 rounded-full bg-success shrink-0"
+                  aria-hidden
+                />
+                <span className="font-mono text-sm text-ink">
+                  Publishes directly (share now)
+                </span>
+              </div>
+              <p className="text-2xs text-mute mt-2">
+                the video goes live on the page immediately — no queue, no
+                scheduled date
+              </p>
+            </div>
           </div>
         </div>
 

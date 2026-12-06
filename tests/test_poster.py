@@ -71,11 +71,13 @@ class FakeBufferClient:
         self.calls.append(("wait", {}))
         return dict(self.asset)
 
-    def create_post(self, *, channel_id, text, video_asset_id, mode="now", due_at=None):
+    def create_post(self, *, channel_id, text, video_asset_id, service="",
+                    mode="now", due_at=None):
         self.create_calls.append({
             "channel_id": channel_id,
             "text": text,
             "asset": video_asset_id,
+            "service": service,
             "mode": mode,
         })
         self.calls.append(("create", {"channel": channel_id}))
@@ -247,6 +249,9 @@ def test_post_success_marks_video_posted(worker, db):
     assert client.create_calls[0]["channel_id"] == "ch-tt"
     assert client.create_calls[0]["text"] == "Al-Kahf #coran"
     assert client.create_calls[0]["mode"] == "now"
+    # the channel's platform is forwarded so the real client can send
+    # Buffer's required per-platform metadata (instagram reel type…)
+    assert client.create_calls[0]["service"] == "tiktok"
 
 
 def test_post_random_picks_least_posted_platform(worker, db):
@@ -384,6 +389,22 @@ def test_auto_post_not_scheduled_when_disabled(worker, db):
     assert db["executions"].find_one({"kind": "post"}) is None
 
 
+def test_legacy_queue_draft_mode_normalized_to_now(worker, db):
+    """Direct publishing only: a config saved by an older UI with
+    post_mode "queue"/"draft" must be normalized to "now" so every post
+    goes live on the page immediately (shareNow), never scheduled."""
+    configure(db, enabled=True, post_mode="draft",
+              next_post_at=utcnow() - timedelta(minutes=1))
+    cfg = db["autopost_config"].find_one({"_id": "global"})
+    assert cfg["post_mode"] == "draft"  # legacy value in the DB
+    worker.tick()
+    cfg = db["autopost_config"].find_one({"_id": "global"})
+    assert cfg["post_mode"] == "now"
+    doc = db["executions"].find_one({"kind": "post", "trigger": "auto"})
+    assert doc is not None
+    assert doc["params"]["post_mode"] == "now"
+
+
 # --- Recovery / claims -----------------------------------------------------------------
 
 
@@ -473,6 +494,81 @@ def test_buffer_client_create_post_payload(monkeypatch):
     assert variables["input"]["mode"] == "addToQueue"
     assert variables["input"]["schedulingType"] == "automatic"
     assert variables["input"]["assets"] == [{"video": {"id": "a1"}}]
+    # no service → no metadata key at all (TikTok needs none)
+    assert "metadata" not in variables["input"]
+
+
+def test_buffer_client_create_post_share_now_instagram(monkeypatch):
+    """Direct publish + Buffer's REQUIRED Instagram metadata (reel type).
+
+    Regression tests for the two live-API failures found during the real
+    post test: shareNow mode (publish immediately) and the mandatory
+    metadata.instagram.type — Buffer rejects Instagram posts without it
+    ("Instagram posts require a type (post, story, or reel)").
+    """
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured.update({"json": json})
+        return FakeResponse(200, {
+            "data": {"createPost": {"post": {"id": "p1", "dueAt": "now"}}}
+        })
+
+    monkeypatch.setattr("worker.buffer_client.requests.post", fake_post)
+    post = BufferClient("k").create_post(
+        channel_id="ch-ig", text="salam", video_asset_id="a1",
+        service="instagram", mode="now",
+    )
+    assert post == {"id": "p1", "dueAt": "now"}
+    post_input = captured["json"]["variables"]["input"]
+    assert post_input["mode"] == "shareNow"
+    assert post_input["metadata"] == {
+        "instagram": {"type": "reel", "shouldShareToFeed": True},
+    }
+
+
+def test_buffer_client_create_post_facebook_metadata(monkeypatch):
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured.update({"json": json})
+        return FakeResponse(200, {
+            "data": {"createPost": {"post": {"id": "p3"}}}
+        })
+
+    monkeypatch.setattr("worker.buffer_client.requests.post", fake_post)
+    BufferClient("k").create_post(
+        channel_id="ch-fb", text="f", video_asset_id="a1",
+        service="facebook", mode="now",
+    )
+    post_input = captured["json"]["variables"]["input"]
+    assert post_input["mode"] == "shareNow"
+    assert post_input["metadata"] == {"facebook": {"type": "reel"}}
+
+
+def test_buffer_client_queries_use_buffer_scalar_types():
+    """Regression test for the live-API validation error:
+    'Variable "$organizationId" of type "ID!" used in position expecting
+    type "OrganizationId!"' — Buffer ids use dedicated GraphQL scalars.
+    """
+    assert "($organizationId: OrganizationId!)" in BufferClient.CHANNELS_QUERY
+    assert "($organizationId: OrganizationId!, $ids: [AssetId!]!)" \
+        in BufferClient.ASSETS_QUERY
+    assert ": ID!" not in BufferClient.CHANNELS_QUERY
+    assert ": ID!" not in BufferClient.ASSETS_QUERY
+
+
+def test_default_caption_used_when_config_caption_empty(worker, db):
+    """A post with no caption anywhere still publishes a fitting Quran
+    caption (DEFAULT_CAPTION) instead of going out bare."""
+    configure(db, caption="")
+    make_slice(db)
+    doc = queue_post(worker, platform="tiktok", caption="")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    client = FakeBufferClient.instances[-1]
+    assert client.create_calls[0]["text"] == poster_mod.DEFAULT_CAPTION
 
 
 def test_buffer_client_create_post_draft(monkeypatch):

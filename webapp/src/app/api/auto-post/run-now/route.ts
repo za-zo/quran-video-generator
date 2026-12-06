@@ -71,6 +71,10 @@ export async function POST(req: NextRequest) {
       postMode = null;
     }
   }
+  // Direct publishing only — normalize a legacy queue/draft value (and the
+  // config fallback below) so a manual post always goes live immediately
+  // (shareNow), never queued or saved as a draft.
+  if (postMode !== "now") postMode = "now";
 
   if (Object.keys(fieldErrors).length > 0) {
     return NextResponse.json(
@@ -88,7 +92,8 @@ export async function POST(req: NextRequest) {
       .findOne({ _id: "global" });
     const platformFinal = platform || String(cfg?.platform_target || "random");
     const captionFinal = (caption ?? String(cfg?.caption ?? "")) as string;
-    const modeFinal = postMode || String(cfg?.post_mode || "now");
+    // Direct publishing: always shareNow (postMode was normalized above).
+    const modeFinal = "now";
 
     const oid = new ObjectId();
     const now = new Date();

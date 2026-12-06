@@ -14,7 +14,8 @@
  *   - choose where each post goes: TikTok / Instagram / Facebook / random
  *     (random = the platform with the fewest posts so far);
  *   - set the global caption (with {{audio_name}} / {{video_url}}
- *     placeholders) and the Buffer scheduling mode (now / queue / draft);
+ *     placeholders); every post is published DIRECTLY on the page
+ *     (Buffer shareNow) — never scheduled for a later date;
  *   - publish one video manually with per-run overrides;
  *   - watch everything live: next post countdown, worker heartbeat,
  *     recent post executions (same SSE stream as /executions, kind=post).
@@ -55,17 +56,13 @@ type ChannelsResponse = {
   error?: string;
 };
 
+// NOTE: posts always publish DIRECTLY (Buffer shareNow) — never queue /
+// draft / a later date. The post_mode field stays "now" for API compat.
 const PLATFORM_OPTIONS = [
   { label: "Random — least-posted platform", value: "random" },
   { label: "TikTok", value: "tiktok" },
   { label: "Instagram", value: "instagram" },
   { label: "Facebook", value: "facebook" },
-];
-
-const MODE_OPTIONS = [
-  { label: "Publish now", value: "now" },
-  { label: "Add to Buffer queue", value: "queue" },
-  { label: "Save as draft", value: "draft" },
 ];
 
 export default function AutoPostPage() {
@@ -74,7 +71,8 @@ export default function AutoPostPage() {
   const [intervalInput, setIntervalInput] = useState("60");
   const [concurrencyInput, setConcurrencyInput] = useState("1");
   const [platformInput, setPlatformInput] = useState("random");
-  const [modeInput, setModeInput] = useState("now");
+  // Posts always publish directly — the mode is fixed at "now" (shareNow).
+  const [modeInput] = useState("now");
   const [captionInput, setCaptionInput] = useState("");
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [saving, setSaving] = useState(false);
@@ -101,7 +99,6 @@ export default function AutoPostPage() {
         setIntervalInput(String(cfg.interval_minutes ?? 60));
         setConcurrencyInput(String(cfg.max_concurrent_posts ?? 1));
         setPlatformInput(String(cfg.platform_target ?? "random"));
-        setModeInput(String(cfg.post_mode ?? "now"));
         setCaptionInput(String(cfg.caption ?? ""));
       }
     } catch (e) {
@@ -202,7 +199,6 @@ export default function AutoPostPage() {
       setIntervalInput(String(data.interval_minutes ?? 60));
       setConcurrencyInput(String(data.max_concurrent_posts ?? 1));
       setPlatformInput(String(data.platform_target ?? "random"));
-      setModeInput(String(data.post_mode ?? "now"));
       setCaptionInput(String(data.caption ?? ""));
       setFeedback({ ok: true, text: data?.message ?? "saved" });
     } catch (e) {
@@ -490,19 +486,11 @@ export default function AutoPostPage() {
                 ))}
               </select>
             </FormField>
-            <FormField label="Scheduling" hint="how Buffer handles every created post">
-              <select
-                className="field-input"
-                value={modeInput}
-                onChange={(e) => {
-                  markDirty();
-                  setModeInput(e.target.value);
-                }}
-              >
-                {MODE_OPTIONS.map((o) => (
-                  <option key={o.value} value={o.value}>{o.label}</option>
-                ))}
-              </select>
+            <FormField label="Publishing" hint="every post is published directly on the page — never scheduled">
+              <div className="field-input flex items-center gap-2 select-none bg-paperSoft">
+                <span className="inline-block w-1.5 h-1.5 rounded-full bg-success" aria-hidden />
+                <span className="font-mono text-sm text-ink">Publish directly (share now)</span>
+              </div>
             </FormField>
           </div>
 
