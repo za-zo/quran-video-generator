@@ -17,9 +17,15 @@
  *   - choose the caption policy: random (least-used caption of the whole
  *     library) or a selected set of captions (least-used among those).
  *     Managed on the /captions page; no caption = no post;
+ *   - choose the category policy: random (the category with the fewest
+ *     posted videos — uncategorized outputs count as their own bucket) or
+ *     a selected set of categories (same rotation among those); one pick
+ *     = always that category;
  *   - watch the Buffer API quota: totals per day / per month + the
  *     complete per-request log (name, datetime, status);
- *   - publish one video manually with per-run overrides;
+ *   - publish one video manually with per-run overrides — the popup's
+ *     "use default config" toggle (ON by default) reuses the platform +
+ *     category policy from this page, or lets you override them per run;
  *   - watch everything live: next post countdown, worker heartbeat,
  *     recent post executions (same SSE stream as /executions, kind=post).
  *
@@ -38,6 +44,7 @@ import { ManualPostModal } from "@/components/ManualPostModal";
 import { ExecutionLogsModal } from "@/components/ExecutionLogsModal";
 import { FormField } from "@/components/FormField";
 import { CaptionPicker, type SelectedCaption } from "@/components/CaptionPicker";
+import { CategoryPicker, type SelectedCategory } from "@/components/CategoryPicker";
 import { BufferUsagePanel } from "@/components/BufferUsagePanel";
 import { formatRelative, formatTimestamp } from "@/lib/format";
 import type {
@@ -75,6 +82,8 @@ export default function AutoPostPage() {
   const [platformInput, setPlatformInput] = useState("random");
   const [randomCaption, setRandomCaption] = useState(true);
   const [selectedCaptions, setSelectedCaptions] = useState<SelectedCaption[]>([]);
+  const [randomCategory, setRandomCategory] = useState(true);
+  const [selectedCategories, setSelectedCategories] = useState<SelectedCategory[]>([]);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [savingKey, setSavingKey] = useState(false);
@@ -103,6 +112,10 @@ export default function AutoPostPage() {
         setRandomCaption(cfg.caption_mode !== "selected");
         if (Array.isArray(cfg.selected_captions)) {
           setSelectedCaptions(cfg.selected_captions);
+        }
+        setRandomCategory(cfg.category_mode !== "selected");
+        if (Array.isArray(cfg.selected_categories)) {
+          setSelectedCategories(cfg.selected_categories);
         }
       }
     } catch (e) {
@@ -182,6 +195,8 @@ export default function AutoPostPage() {
           platform_target: platformInput || "random",
           caption_mode: randomCaption ? "random" : "selected",
           selected_caption_ids: randomCaption ? [] : selectedCaptions.map((c) => c._id),
+          category_mode: randomCategory ? "random" : "selected",
+          selected_category_ids: randomCategory ? [] : selectedCategories.map((c) => c._id),
           post_mode: "now",
           ...extra,
         }),
@@ -221,6 +236,8 @@ export default function AutoPostPage() {
           platform_target: config?.platform_target ?? "random",
           caption_mode: config?.caption_mode ?? "random",
           selected_caption_ids: config?.selected_caption_ids ?? [],
+          category_mode: config?.category_mode ?? "random",
+          selected_category_ids: config?.selected_category_ids ?? [],
           post_mode: "now",
         }),
       });
@@ -236,6 +253,8 @@ export default function AutoPostPage() {
       setPlatformInput(String(data.platform_target ?? "random"));
       setRandomCaption(data.caption_mode !== "selected");
       setSelectedCaptions(Array.isArray(data.selected_captions) ? data.selected_captions : []);
+      setRandomCategory(data.category_mode !== "selected");
+      setSelectedCategories(Array.isArray(data.selected_categories) ? data.selected_categories : []);
       setFeedback({ ok: true, text: data?.message ?? "saved" });
     } catch (e) {
       setFeedback({ ok: false, text: e instanceof Error ? e.message : "network error" });
@@ -264,6 +283,8 @@ export default function AutoPostPage() {
           platform_target: config?.platform_target ?? "random",
           caption_mode: config?.caption_mode ?? "random",
           selected_caption_ids: config?.selected_caption_ids ?? [],
+          category_mode: config?.category_mode ?? "random",
+          selected_category_ids: config?.selected_category_ids ?? [],
           post_mode: "now",
           buffer_api_key: key,
         }),
@@ -621,6 +642,68 @@ export default function AutoPostPage() {
             )}
           </div>
 
+          {/* Category policy */}
+          <div className="hairline-t pt-6 mt-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4">
+              <div>
+                <div className="eyebrow mb-3">RANDOM CATEGORY (LEAST-POSTED FIRST)</div>
+                <Toggle
+                  on={randomCategory}
+                  onToggle={(next) => {
+                    markDirty();
+                    setRandomCategory(next);
+                  }}
+                />
+                <p className="text-2xs text-mute mt-3">
+                  ON = each post takes a video from the category with the
+                  fewest posted videos so far (even spread, uncategorized
+                  outputs count as their own bucket). OFF = post only from
+                  the categories you pick →
+                </p>
+                <p className="text-2xs text-mute mt-2">
+                  managed on the{" "}
+                  <Link href="/categories" className="quiet-link">
+                    /categories
+                  </Link>{" "}
+                  page · {config?.categories_count ?? 0} categor
+                  {(config?.categories_count ?? 0) === 1 ? "y" : "ies"} available
+                </p>
+              </div>
+              <div>
+                {!randomCategory ? (
+                  <>
+                    <div className="eyebrow mb-3">CATEGORIES TO USE (LEAST-POSTED FIRST)</div>
+                    <CategoryPicker
+                      selected={selectedCategories}
+                      onChange={(next) => {
+                        markDirty();
+                        setSelectedCategories(next);
+                      }}
+                    />
+                    <p className="text-2xs text-mute mt-3">
+                      one category = always that one · several = the least-posted
+                      of them. No category selected = the worker stops and posts
+                      nothing.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="eyebrow mb-3">CATEGORIES TO USE</div>
+                    <p className="text-sm text-mute italic">
+                      disable random category to pick specific categories.
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
+            {randomCategory === false && selectedCategories.length === 0 && (
+              <p className="text-2xs text-warn font-mono mt-4">
+                ⚠ no category selected — every post will stop until you pick at
+                least one category above (no category = no post).
+              </p>
+            )}
+          </div>
+
           <div className="flex items-center gap-4 hairline-t pt-6 mt-6 flex-wrap">
             <button type="button" className="btn-primary" onClick={() => save()} disabled={saving || toggling}>
               {saving ? "Saving…" : "Save configuration"}
@@ -689,9 +772,10 @@ export default function AutoPostPage() {
             <li>Paste your Buffer API key and click “Refresh from Buffer” — organizations and channels are fetched once and cached in the database (this costs 1-2 API requests, one time).</li>
             <li>Create captions on the /captions page. Each post picks the least-used caption (from the whole library, or from the ones you select in the settings).</li>
             <li>When auto post is ON and the countdown reaches zero, the worker queues a post with the settings above.</li>
-            <li>Each post picks a random video output that is not yet posted and not flagged bad — atomically, so parallel posts never pick the same video — uploads it to Buffer and creates the post on the selected platform. This spends ~2 requests (upload + createPost); account info comes from the cache.</li>
+            <li>Each post picks a video output that is not yet posted and not flagged bad — from the category with the fewest posted videos so far (the whole library, or only the ones you select in the settings) — atomically, so parallel posts never pick the same video — uploads it to Buffer and creates the post on the selected platform. This spends ~2 requests (upload + createPost); account info comes from the cache.</li>
             <li>Every Buffer request is logged (name, datetime, status) and counted per day / per month in the API usage section above.</li>
             <li>The video is then marked as posted on the /outputs page with the channel it went to (“TikTok - account name”).</li>
+            <li>“Post now” opens a popup with a single simplifying toggle: use default config (ON by default) reuses the platform and category policy from this page for that one run — turn it OFF to pick a platform and categories for that post only.</li>
           </ol>
         </section>
       </div>

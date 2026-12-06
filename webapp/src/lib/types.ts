@@ -191,17 +191,44 @@ export interface PostRunParams {
   /** Manual caption text override — empty = apply the config caption policy. */
   caption: string;
   post_mode: PostMode;
+  /** Which categories the video may come from ("random" | "selected"). */
+  category_mode: string;
+  /** Category ids used when category_mode = "selected". */
+  selected_category_ids: string[];
 }
 
 export const DEFAULT_POST_PARAMS: PostRunParams = {
   platform: "random",
   caption: "",
   post_mode: "now",
+  category_mode: "random",
+  selected_category_ids: [],
 };
 
 /** How the caption is picked for each post (from the caption library). */
 export type CaptionMode = "random" | "selected";
 export const CAPTION_MODES = ["random", "selected"] as const;
+
+/**
+ * How the posting category is picked for each post: random = the category
+ * with the fewest posted videos (rotation, so content spreads evenly);
+ * selected = the same rotation restricted to the chosen categories.
+ */
+export type CategoryMode = "random" | "selected";
+export const CATEGORY_MODES = ["random", "selected"] as const;
+
+/**
+ * A category option for the posting pickers: `posted_count` is how many
+ * videos from that category were already posted (the "usage" the rotation
+ * minimizes), `available_count` is how many eligible unposted videos it
+ * still holds.
+ */
+export interface CategoryPostStats {
+  _id: string;
+  name: string;
+  posted_count: number;
+  available_count: number;
+}
 
 /**
  * A caption in the library (captions collection): unique name + text.
@@ -264,6 +291,10 @@ export interface AutoPostConfigDoc {
   caption_mode: CaptionMode;
   /** Caption ids used when caption_mode = "selected". */
   selected_caption_ids: string[];
+  /** Category policy: random (least-posted category) or a fixed selection. */
+  category_mode: CategoryMode;
+  /** Category ids used when category_mode = "selected". */
+  selected_category_ids: string[];
   post_mode: PostMode;
   next_post_at: Date | string | null;
   last_auto_post_at?: Date | string | null;
@@ -295,6 +326,14 @@ export interface AutoPostStatus extends AutoPostConfigDoc {
   captions_count: number;
   /** The resolved selected caption docs (name + usage) for the picker. */
   selected_captions: { _id: string; name: string; usage_count: number }[];
+  /** Category policy mirrored from the config ("random" | "selected"). */
+  category_mode: CategoryMode;
+  /** Category ids used when category_mode = "selected". */
+  selected_category_ids: string[];
+  /** Total categories available for posting. */
+  categories_count: number;
+  /** The resolved selected category docs (name + posted/available) for the picker chips. */
+  selected_categories: CategoryPostStats[];
   /** True when platform_target is a channel id that is no longer cached. */
   platform_target_missing: boolean;
   /** Server clock, so clients can render countdowns without clock skew. */

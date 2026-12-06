@@ -151,8 +151,17 @@ def make_caption(db, name, text="Salam caption", usage=0):
     }).inserted_id
 
 
+def make_category(db, name):
+    return db["categories"].insert_one({
+        "name": name,
+        "usage_count": 0,
+        "last_used_at": None,
+        "created_at": utcnow(),
+    }).inserted_id
+
+
 def make_slice(db, *, posted_in=None, posted_platform=None, bad=False,
-               url="https://vid.mp4", name="Sourate 1"):
+               url="https://vid.mp4", name="Sourate 1", category_id=None):
     oid = mongomock.ObjectId()
     db["audios"].insert_one({"_id": oid, "name": name})
     doc = {
@@ -163,6 +172,11 @@ def make_slice(db, *, posted_in=None, posted_platform=None, bad=False,
         "bad_result": bad,
         "created_at": utcnow(),
     }
+    if category_id is not None:
+        doc["selected_category_id"] = (
+            category_id if isinstance(category_id, mongomock.ObjectId)
+            else mongomock.ObjectId(str(category_id))
+        )
     if posted_in is not None:
         doc["posted_in"] = posted_in
     if posted_platform is not None:
@@ -171,10 +185,16 @@ def make_slice(db, *, posted_in=None, posted_platform=None, bad=False,
     return oid
 
 
-def queue_post(worker, *, platform="random", caption="", post_mode="now"):
+def queue_post(worker, *, platform="random", caption="", post_mode="now",
+               category_mode=None, selected_category_ids=None):
+    params: dict = {"platform": platform, "caption": caption, "post_mode": post_mode}
+    if category_mode is not None:
+        params["category_mode"] = category_mode
+    if selected_category_ids is not None:
+        params["selected_category_ids"] = selected_category_ids
     return worker._queue_execution(
         trigger="manual",
-        params={"platform": platform, "caption": caption, "post_mode": post_mode},
+        params=params,
     )
 
 
@@ -195,6 +215,8 @@ def configure(db, **overrides):
     cfg["buffer_api_key"] = "test-key"
     cfg["caption_mode"] = overrides.pop("caption_mode", "random")
     cfg["selected_caption_ids"] = overrides.pop("selected_caption_ids", [])
+    cfg["category_mode"] = overrides.pop("category_mode", "random")
+    cfg["selected_category_ids"] = overrides.pop("selected_category_ids", [])
     cfg.update(overrides)
     db["autopost_config"].update_one({"_id": "global"}, {"$set": cfg}, upsert=True)
 
@@ -591,6 +613,218 @@ def test_manual_caption_override_bypasses_the_library(worker, db):
     assert final["status"] == "success", final.get("error_message")
     client = FakeBufferClient.instances[-1]
     assert client.create_calls[0]["text"] == "custom caption Sourate 1"
+
+
+# --- Category policy (random least-posted / selected) ---------------------------
+
+
+def test_category_random_picks_least_posted_bucket(worker, db):
+    """Random category = the bucket with the FEWEST posted videos that still
+    has an eligible video — so posts spread evenly across categories."""
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    cat_a = make_category(db, "Coran")
+    cat_b = make_category(db, "Histoire")
+    # Coran already has 2 posted videos, Histoire has 0 → the post must
+    # claim a video from Histoire.
+    for _ in range(2):
+        make_slice(db, posted_in="TikTok - Coran TikTok", posted_platform="tiktok",
+                   category_id=cat_a)
+    slice_b = make_slice(db, category_id=cat_b)
+    doc = queue_post(worker, platform="ch-tt")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    claimed = db["execution_slices"].find_one({"_id": slice_b})
+    assert claimed["posted_in"] == "TikTok - Coran TikTok"
+    # the log line explains the rotation
+    lines = "\n".join(db["execution_logs"].find_one({"_id": doc["_id"]})["lines"])
+    assert "category: Histoire" in lines
+
+
+def test_category_selected_mode_restricts_the_pool(worker, db):
+    """Selected categories: the video must come from one of them — when the
+    selection holds nothing eligible the post skips with a clear message."""
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    cat_a = make_category(db, "Coran")
+    cat_b = make_category(db, "Histoire")
+    make_slice(db, category_id=cat_a)  # only Coran has an eligible video
+    doc = queue_post(worker, platform="random",
+                     category_mode="selected", selected_category_ids=[str(cat_b)])
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "skipped"
+    assert "selected categories" in (final.get("error_message") or "")
+    client = FakeBufferClient.instances[-1]
+    assert client.calls == []  # nothing was ever uploaded
+
+
+def test_category_selected_multiple_rotates_least_posted(worker, db):
+    """Several selected categories: same least-posted rotation, restricted
+    to the selection (mirrors the selected-captions rule)."""
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    cat_a = make_category(db, "Coran")
+    cat_b = make_category(db, "Histoire")
+    # Coran posted twice, Histoire once → rotation picks Histoire.
+    make_slice(db, posted_in="TikTok - Coran TikTok", posted_platform="tiktok",
+               category_id=cat_a)
+    make_slice(db, posted_in="TikTok - Coran TikTok", posted_platform="tiktok",
+               category_id=cat_a)
+    make_slice(db, posted_in="TikTok - Coran TikTok", posted_platform="tiktok",
+               category_id=cat_b)
+    slice_a = make_slice(db, category_id=cat_a)
+    slice_b = make_slice(db, category_id=cat_b)
+    doc = queue_post(worker, platform="random",
+                     category_mode="selected",
+                     selected_category_ids=[str(cat_a), str(cat_b)])
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    # the video came from Histoire (least-posted of the selection)
+    assert db["execution_slices"].find_one({"_id": slice_b})["posted_in"]
+    assert "posted_in" not in (db["execution_slices"].find_one({"_id": slice_a}) or {})
+
+
+def test_category_single_selection_is_always_that_one(worker, db):
+    """One selected category = every post comes from it, even when other
+    buckets are far less posted."""
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    cat_a = make_category(db, "Coran")
+    cat_b = make_category(db, "Histoire")
+    make_slice(db, category_id=cat_b)  # never posted, would win a rotation
+    slice_a = make_slice(db, category_id=cat_a)
+    doc = queue_post(worker, platform="random",
+                     category_mode="selected", selected_category_ids=[str(cat_a)])
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    assert db["execution_slices"].find_one({"_id": slice_a})["posted_in"]
+
+
+def test_category_uncategorized_bucket_participates_in_random(worker, db):
+    """Legacy videos without a category form their own bucket in random mode
+    (and can even win the rotation), so they stay postable."""
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    cat_a = make_category(db, "Coran")
+    # every categorized video is already posted; the uncategorized one is not
+    make_slice(db, posted_in="TikTok - Coran TikTok", posted_platform="tiktok",
+               category_id=cat_a)
+    fresh = make_slice(db)  # no selected_category_id at all
+    doc = queue_post(worker, platform="random")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    assert db["execution_slices"].find_one({"_id": fresh})["posted_in"]
+    lines = "\n".join(db["execution_logs"].find_one({"_id": doc["_id"]})["lines"])
+    assert "category: uncategorized" in lines
+
+
+def test_no_category_selected_stops_posting(worker, db):
+    """Selected mode with an empty selection stops the post — same rule as
+    captions: nothing gets published."""
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    make_slice(db)
+    doc = queue_post(worker, platform="random",
+                     category_mode="selected", selected_category_ids=[])
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "failed"
+    assert "no category selected" in (final.get("error_message") or "")
+    client = FakeBufferClient.instances[-1]
+    assert client.calls == []
+
+
+def test_deleted_selected_categories_stop_posting(worker, db):
+    """A selection whose categories were all deleted resolves to nothing —
+    the post fails with the same clear error."""
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    make_slice(db)
+    doc = queue_post(worker, platform="random",
+                     category_mode="selected",
+                     selected_category_ids=["507f1f77bcf86cd799439011"])
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "failed"
+    assert "no category selected" in (final.get("error_message") or "")
+
+
+def test_manual_category_params_win_over_config(worker, db):
+    """The run params (written by the manual popup) override the config
+    policy; legacy params without category fields fall back to the config."""
+    cat = make_category(db, "Coran")
+    cfg = {"category_mode": "selected", "selected_category_ids": [str(cat)]}
+    assert worker._category_policy(
+        {"category_mode": "random", "selected_category_ids": []}, cfg
+    ) == ("random", [])
+    assert worker._category_policy({}, cfg) == ("selected", [mongomock.ObjectId(str(cat))])
+    assert worker._category_policy({}, {"category_mode": "random"}) == ("random", [])
+
+
+def test_auto_post_snapshots_category_policy(worker, db):
+    """Auto-scheduled posts snapshot the config category policy into their
+    params, so every execution is self-describing."""
+    cat = make_category(db, "Coran")
+    configure(db, enabled=True, interval_minutes=30,
+              category_mode="selected", selected_category_ids=[str(cat)],
+              next_post_at=utcnow() - timedelta(minutes=1))
+    worker.tick()
+    doc = db["executions"].find_one({"kind": "post", "trigger": "auto"})
+    assert doc is not None
+    assert doc["params"]["category_mode"] == "selected"
+    assert doc["params"]["selected_category_ids"] == [str(cat)]
+
+
+def test_queue_execution_snapshots_and_dedupes_categories(worker):
+    doc = worker._queue_execution(
+        trigger="manual",
+        params={"platform": "random", "caption": "", "post_mode": "now",
+                "category_mode": "selected",
+                "selected_category_ids": ["a", "a", "b", ""]},
+    )
+    assert doc["params"]["category_mode"] == "selected"
+    assert doc["params"]["selected_category_ids"] == ["a", "b"]
+
+
+def test_legacy_queue_execution_defaults_category_to_random(worker):
+    doc = worker._queue_execution(
+        trigger="manual",
+        params={"platform": "random", "caption": "", "post_mode": "now"},
+    )
+    assert doc["params"]["category_mode"] == "random"
+    assert doc["params"]["selected_category_ids"] == []
+
+
+def test_post_with_categories_never_calls_account_info_queries(worker, db):
+    """The category rotation is pure MongoDB work — the quota contract still
+    holds: only upload + createPost spend requests."""
+    configure(db)
+    seed_account_cache(db)
+    make_caption(db, "c1")
+    cat = make_category(db, "Coran")
+    make_slice(db, category_id=cat)
+    doc = queue_post(worker, platform="random")
+    worker.tick()
+    final = wait_final(db, str(doc["_id"]))
+    assert final["status"] == "success", final.get("error_message")
+    client = FakeBufferClient.instances[-1]
+    kinds = [k for k, _ in client.calls]
+    assert "orgs" not in kinds
+    assert "channels" not in kinds
+    assert kinds.count("upload") == 1
+    assert kinds.count("create") == 1
 
 
 # --- Buffer request log (quota audit) ------------------------------------------

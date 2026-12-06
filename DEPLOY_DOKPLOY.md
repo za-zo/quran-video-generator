@@ -132,6 +132,7 @@ per-request log (name, datetime, status).
 | Platform | random | **random** = each post goes to the platform with the fewest posts so far (even spread); or a specific channel picked from the refreshed list (`TikTok - Coran TikTok`) |
 | Publishing | now | every post is published **directly on the page, immediately** (Buffer `shareNow`) — never added to a queue, never scheduled for a later date |
 | Random caption | ON | every post takes the **least-used caption** of the library (even spread); OFF = post only with the captions you pick (same least-used rule, restricted to the selection) |
+| Random category | ON | every post takes a video from the category with the **fewest posted videos so far** (even spread — legacy outputs without a category form their own bucket); OFF = post only from the categories you pick (same least-posted rule, restricted to the selection; one pick = always it) |
 
 **Captions** are managed on the **/captions** page (sidebar → PUBLISHING →
 Captions): add / edit / delete with search, sort, filter and pagination.
@@ -142,16 +143,38 @@ incremented per published post so the least-used rotation keeps them even.
 post stops and nothing is published** (check the /captions page if every
 post fails).
 
+**Post categories** mirror that: the picker (search + `[name] [N posted ·
+N ready]` options, one `[x]` per selected row, a category can be selected
+once only) shows for each category how many of its videos were already
+posted (the number the rotation minimizes) and how many are still ready to
+post. **No category selected in "selected" mode = no post** (the worker
+stops with a clear error), and a selection whose categories were all
+deleted also stops — the same rules as captions.
+
+**Manual post popup** — simplified with a single toggle at the top:
+
+- **Use default config** (default ON): the run reuses the platform and the
+  category policy from the Auto Post settings — the popup just shows what
+  will be used, and only the caption can still be overridden;
+- OFF: the two per-run configs appear — **Platform** (random or a cached
+  channel) and **Categories** (random + min usage, or a hand-picked
+  selection with the same searchable picker) — then **Post now**.
+
 **How a post executes** (watch it live in the popup, same as a run):
 
 1. the worker resolves the target from the **cached** account info —
    "random" picks the least-posted platform, then the least-used channel
    of that platform; a specific channel goes straight there;
 2. it checks that a caption is available (library or selection) — **no
-   caption = no post**;
-3. it claims a random **unposted, non-bad** video — atomically with
-   MongoDB `findOneAndUpdate`, so parallel posts can never pick the same
-   video — and marks it claimed;
+   caption = no post** — and resolves the category policy: random = the
+   category with the fewest posted videos that still has an eligible
+   video (uncategorized outputs count as their own bucket so legacy videos
+   stay postable); selected = the same rotation restricted to the
+   selection (one selected category = always that one). A selected mode
+   with no valid category **stops the post** (nothing is published);
+3. it claims a random **unposted, non-bad** video **from the chosen
+   category bucket** — atomically with MongoDB `findOneAndUpdate`, so
+   parallel posts can never pick the same video — and marks it claimed;
 4. it uploads the MP4 to Buffer from its Cloudinary URL (the upload
    endpoint long-waits up to 30s server-side, so most videos need no
    status check at all) and picks the least-used caption;

@@ -19,10 +19,14 @@ Control flow (mirrors the production scheduler)
    * claims queued posts atomically and runs up to ``max_concurrent_posts``
      in parallel (lightweight HTTP work — threads, not subprocesses);
    * each run: resolves the target from the CACHED Buffer account info →
-     claims a random **unposted, non-bad** video (atomic ``findOneAndUpdate``
-     so concurrent runs can never pick the same video) → picks a caption
-     (least-used) from the caption library → uploads the video to Buffer by
-     URL → creates the post → marks the video as posted.
+     resolves the category policy (random = the least-posted category that
+     still has an eligible video, uncategorized outputs count as their own
+     bucket; selected = the same rotation restricted to the selection) →
+     claims a random **unposted, non-bad** video from that bucket (atomic
+     ``findOneAndUpdate`` so concurrent runs can never pick the same
+     video) → picks a caption (least-used) from the caption library →
+     uploads the video to Buffer by URL → creates the post → marks the
+     video as posted.
 
 Quota-friendly design (Buffer free plan = ~1000 requests / 30 days)
 --------------------------------------------------------------------
@@ -97,6 +101,7 @@ POST_KIND = "post"
 SUPPORTED_PLATFORMS = ("tiktok", "instagram", "facebook")
 POST_MODES = ("now", "queue", "draft")
 CAPTION_MODES = ("random", "selected")
+CATEGORY_MODES = ("random", "selected")
 
 # Display names used for "Platform - Account" labels (posted_in, request
 # log names, execution records).
@@ -121,6 +126,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "platform_target": "random",      # "random" or a cached Buffer channel id
     "caption_mode": "random",          # random (least-used) | selected captions
     "selected_caption_ids": [],        # caption ids used when caption_mode=selected
+    "category_mode": "random",          # random (least-posted) | selected categories
+    "selected_category_ids": [],        # category ids used when category_mode=selected
     "post_mode": "now",
     "buffer_api_key": "",            # falls back to env BUFFER_API_KEY
     "next_post_at": None,
@@ -162,6 +169,14 @@ class _PostCanceled(Exception):
 
 class _NoVideoAvailable(Exception):
     """No eligible (unposted, non-bad) video left to post."""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class _NoCategorySelected(Exception):
+    """category_mode "selected" but no valid category id remains."""
 
 
 class _NoCaptionAvailable(Exception):
@@ -205,6 +220,7 @@ class AutoPostWorker:
         self.logs = db["execution_logs"]
         self.slices = db["execution_slices"]
         self.captions = db["captions"]
+        self.categories = db["categories"]
         self.buffer_account = db["buffer_account"]
         self.request_logs = db["buffer_request_logs"]
         self.max_post_seconds = max_post_seconds or int(
@@ -318,6 +334,21 @@ class AutoPostWorker:
                 {"_id": CONFIG_ID}, {"$set": {"selected_caption_ids": []}}
             )
             doc["selected_caption_ids"] = []
+        # Category policy (same shape as the caption policy). "random" =
+        # the least-posted category rotation; "selected" = the same
+        # rotation restricted to selected_category_ids.
+        if doc.get("category_mode") not in CATEGORY_MODES:
+            self.config.update_one(
+                {"_id": CONFIG_ID},
+                {"$set": {"category_mode": "random", "selected_category_ids": []}},
+            )
+            doc["category_mode"] = "random"
+            doc["selected_category_ids"] = []
+        if not isinstance(doc.get("selected_category_ids"), list):
+            self.config.update_one(
+                {"_id": CONFIG_ID}, {"$set": {"selected_category_ids": []}}
+            )
+            doc["selected_category_ids"] = []
         # Direct publishing only: queue/draft were removed from the UI, so
         # any legacy value still stored in the DB is normalized to "now" —
         # every post must go live on the page immediately (shareNow).
@@ -364,6 +395,10 @@ class AutoPostWorker:
                 "platform": cfg.get("platform_target") or "random",
                 "caption": "",  # caption policy is resolved at post time
                 "post_mode": cfg.get("post_mode") or "now",
+                "category_mode": cfg.get("category_mode") or "random",
+                "selected_category_ids": [
+                    str(x) for x in (cfg.get("selected_category_ids") or [])
+                ],
             },
         )
         self._advance_next_post(interval_minutes=cfg.get("interval_minutes"), started_run=doc)
@@ -395,6 +430,15 @@ class AutoPostWorker:
         if mode not in POST_MODES:
             mode = "now"
         caption = str(params.get("caption") or "")[:MAX_CAPTION_CHARS]
+        # Category policy ("random" least-posted rotation | "selected" ids).
+        category_mode = str(params.get("category_mode") or "random").strip() or "random"
+        if category_mode not in CATEGORY_MODES:
+            category_mode = "random"
+        selected_category_ids: list[str] = []
+        for raw in (params.get("selected_category_ids") or []):
+            value = str(raw)
+            if value and value not in selected_category_ids:
+                selected_category_ids.append(value)
         oid = ObjectId()
         label = f"post-{utcnow():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"
         now = utcnow()
@@ -405,7 +449,13 @@ class AutoPostWorker:
             "trigger": trigger,
             "run_label": label,
             "github_run_id": label,
-            "params": {"platform": platform, "caption": caption, "post_mode": mode},
+            "params": {
+                "platform": platform,
+                "caption": caption,
+                "post_mode": mode,
+                "category_mode": category_mode,
+                "selected_category_ids": selected_category_ids,
+            },
             "created_at": now,
             "started_at": None,
             "completed_at": None,
@@ -461,13 +511,23 @@ class AutoPostWorker:
         try:
             try:
                 self._execute_post(handle)
-            except _NoVideoAvailable:
+            except _NoVideoAvailable as exc:
+                detail = str(exc.message or "") or (
+                    "no unposted video available — nothing to post (generate more "
+                    "videos, or clear some posted_in marks on /outputs)"
+                )
                 self._append_logs(execution_id, [
-                    f"{ts()}  [worker] no unposted video available — nothing to post "
-                    "(generate more videos, or clear some posted_in marks on /outputs)",
+                    f"{ts()}  [worker] {detail}",
                 ])
-                self._finalize(handle, status="skipped",
-                               error="no unposted video available")
+                self._finalize(handle, status="skipped", error=detail)
+                return
+            except _NoCategorySelected as exc:
+                # "selected" categories but none resolves to an existing
+                # category — same rule as captions: nothing gets posted.
+                self._append_logs(execution_id, [
+                    f"{ts()}  [worker] ✗ {exc}",
+                ])
+                self._finalize(handle, status="failed", error=str(exc))
                 return
             except _NoCaptionAvailable as exc:
                 # No caption = no post. The user explicitly wants NOTHING
@@ -588,9 +648,39 @@ class AutoPostWorker:
             if not self._caption_candidates(cfg):
                 raise _NoCaptionAvailable(self._no_caption_error(cfg))
 
-        # 5. Claim a random unposted, non-bad video — atomic findOneAndUpdate
-        #    so concurrent executions can never take the same video.
-        slice_doc = self._claim_next_unposted(execution_id)
+        # 5. Category policy → which categories the video may come from.
+        #    Checked BEFORE claiming a video so a broken policy stops the
+        #    post without touching anything:
+        #      * random   → the least-posted category that still has an
+        #        eligible video (uncategorized outputs count as their own
+        #        bucket, so legacy videos stay postable);
+        #      * selected → the same least-posted rotation, restricted to
+        #        the selection; one selected category = always that one.
+        category_mode, category_ids = self._category_policy(params, cfg)
+        if category_mode == "selected" and not category_ids:
+            raise _NoCategorySelected(
+                "no category selected (or the selected categories no longer "
+                "exist) — pick categories in the Auto Post settings or switch "
+                "back to random"
+            )
+        bucket = self._pick_category(category_mode, category_ids)
+        if bucket is None:
+            if category_mode == "selected":
+                raise _NoVideoAvailable(
+                    "no unposted video available in the selected categories — "
+                    "generate more videos or widen the selection"
+                )
+            raise _NoVideoAvailable()
+        self._append_logs(execution_id, [
+            f"{ts()}  [worker] category: {bucket['name']} ({bucket['detail']})",
+        ])
+
+        # 6. Claim a random unposted, non-bad video from the chosen category
+        #    bucket — atomic findOneAndUpdate so concurrent executions can
+        #    never take the same video.
+        slice_doc = self._claim_next_unposted(
+            execution_id, self._category_condition(bucket)
+        )
         handle.claimed_slice_id = slice_doc["_id"]
         handle.check_alive()
         video_url = (slice_doc.get("output") or {}).get("cloudinary_url") or ""
@@ -603,7 +693,7 @@ class AutoPostWorker:
             {"_id": oid}, {"$set": {"total_slices": 1}},
         )
 
-        # 6. Caption (manual override wins; else least-used caption from the
+        # 7. Caption (manual override wins; else least-used caption from the
         #    library — random across all captions or across the selected
         #    ones). Placeholders are resolved against the claimed video.
         if override_caption:
@@ -619,7 +709,7 @@ class AutoPostWorker:
             f"{ts()}  [worker] caption: {caption[:160]}",
         ])
 
-        # 7. Upload the video to Buffer by URL, wait until ready. The upload
+        # 8. Upload the video to Buffer by URL, wait until ready. The upload
         #    endpoint long-waits up to 30s server-side, so most videos need
         #    no status poll at all.
         handle.check_alive()
@@ -652,7 +742,7 @@ class AutoPostWorker:
         ])
         handle.check_alive()
 
-        # 8. Create the post — published DIRECTLY on the page (shareNow);
+        # 9. Create the post — published DIRECTLY on the page (shareNow);
         #    the service drives Buffer's required per-platform metadata
         #    (Instagram rejects posts without metadata.instagram.type).
         post = client.create_post(
@@ -670,7 +760,7 @@ class AutoPostWorker:
             + (f", due {due_at}" if due_at else "") + ")",
         ])
 
-        # 9. Mark the video as posted ("Platform - Account") and count the
+        # 10. Mark the video as posted ("Platform - Account") and count the
         #    caption usage so the least-used picker keeps rotating.
         now = utcnow()
         self.slices.update_one(
@@ -805,12 +895,156 @@ class AutoPostWorker:
             caption = caption.replace("{{ " + token + " }}", value)
         return caption
 
+    # --- Category policy ---------------------------------------------------------
+
+    def _category_policy(
+        self, params: dict[str, Any], cfg: dict[str, Any]
+    ) -> tuple[str, list[ObjectId]]:
+        """Resolve the category policy for one post.
+
+        Returns ``(mode, ids)``:
+
+        * ``("random", [])``  — the least-posted category rotation over every
+          category (plus the uncategorized bucket);
+        * ``("selected", ids)`` — the same rotation restricted to the given
+          categories. Params (written by the webapp / manual popup) win over
+          the saved config; legacy executions without category fields fall
+          back to the config doc. Invalid / duplicate ids are dropped.
+        """
+        mode = str(params.get("category_mode") or cfg.get("category_mode") or "random")
+        if mode not in CATEGORY_MODES:
+            mode = "random"
+        if mode != "selected":
+            return "random", []
+        raw = params.get("selected_category_ids")
+        if raw is None:
+            raw = cfg.get("selected_category_ids")
+        ids: list[ObjectId] = []
+        seen: set[str] = set()
+        for item in (raw or []):
+            try:
+                oid = ObjectId(str(item))
+            except Exception:
+                continue
+            if str(oid) not in seen:
+                seen.add(str(oid))
+                ids.append(oid)
+        # Keep only the categories that still exist (deleted ones drop out
+        # of the rotation gracefully; an all-deleted selection surfaces as
+        # _NoCategorySelected below — same rule as the caption policy).
+        if ids:
+            existing = {
+                str(doc["_id"])
+                for doc in self.categories.find({"_id": {"$in": ids}}, {"_id": 1})
+            }
+            ids = [i for i in ids if str(i) in existing]
+        return "selected", ids
+
+    def _bucket_counts(self) -> tuple[dict[str, int], dict[str, int]]:
+        """Per-category-bucket counts used by the rotation.
+
+        Returns ``(available, posted)`` where each map is keyed by the
+        category id (as ``str``; ``""`` = the uncategorized bucket) and:
+
+        * ``available[b]`` — how many eligible (unposted, non-bad, unclaimed)
+          videos bucket ``b`` still holds;
+        * ``posted[b]``    — how many videos from bucket ``b`` were already
+          published (the "usage" the rotation minimizes — computed from the
+          slices themselves, so it never touches the production
+          ``usage_count`` of the categories).
+        """
+        available: dict[str, int] = {}
+        for doc in self.slices.find(
+            self._candidate_filter(), {"selected_category_id": 1}
+        ):
+            key = str(doc.get("selected_category_id") or "")
+            available[key] = available.get(key, 0) + 1
+        posted: dict[str, int] = {}
+        for doc in self.slices.find(
+            {"posted_in": {"$nin": [None, ""]}}, {"selected_category_id": 1}
+        ):
+            key = str(doc.get("selected_category_id") or "")
+            posted[key] = posted.get(key, 0) + 1
+        return available, posted
+
+    def _pick_category(
+        self, mode: str, ids: list[ObjectId]
+    ) -> dict[str, Any] | None:
+        """Choose the bucket the next video comes from.
+
+        The bucket with the FEWEST posted videos wins (ties broken
+        randomly) among the buckets that still hold at least one eligible
+        video — so content spreads evenly across categories and an
+        exhausted category never blocks a post. Returns ``None`` when no
+        bucket has an eligible video.
+        """
+        available, posted = self._bucket_counts()
+        if mode == "selected":
+            available = {str(i): available.get(str(i), 0) for i in ids}
+        keys = [k for k, n in available.items() if n > 0]
+        if not keys:
+            return None
+        chosen = min(keys, key=lambda k: (posted.get(k, 0), random.random()))
+
+        name = "uncategorized"
+        if chosen:
+            cat = self.categories.find_one({"_id": ObjectId(chosen)})
+            if cat is None:
+                name = f"(deleted category {chosen})"
+            else:
+                name = str(cat.get("name") or chosen)
+        # Rotation summary: every competing bucket and its posted count,
+        # least-posted first (capped so the line stays readable).
+        ordered = sorted(keys, key=lambda k: (posted.get(k, 0), k))[:6]
+        detail = " · ".join(
+            f"{self._bucket_label(k)}={posted.get(k, 0)}" for k in ordered
+        )
+        if len(keys) > len(ordered):
+            detail += f" · +{len(keys) - len(ordered)} more"
+        if mode == "selected":
+            n = len(ids)
+            detail = (
+                f"always this one · {detail}"
+                if n == 1
+                else f"least-posted of the {n} selected categories · {detail}"
+            )
+        else:
+            detail = f"least-posted rotation · {detail}"
+        return {"key": chosen, "name": name, "detail": detail}
+
+    def _bucket_label(self, key: str) -> str:
+        """Short bucket label for the rotation log line."""
+        if not key:
+            return "uncategorized"
+        cat = self.categories.find_one({"_id": ObjectId(key)})
+        return str((cat or {}).get("name") or key[:8])
+
+    def _category_condition(self, bucket: dict[str, Any]) -> dict[str, Any] | None:
+        """Mongo condition restricting the video claim to one bucket.
+
+        ``bucket["key"]`` is the category id (``""`` = uncategorized). The
+        condition matches both the ObjectId and its string form so slices
+        written by older code paths still resolve.
+        """
+        if not bucket.get("key"):
+            return {
+                "$or": [
+                    {"selected_category_id": None},
+                    {"selected_category_id": {"$exists": False}},
+                    {"selected_category_id": ""},
+                ]
+            }
+        oid = ObjectId(bucket["key"])
+        return {"selected_category_id": {"$in": [oid, str(oid)]}}
+
     # --- Video claiming ---------------------------------------------------------------
 
-    def _candidate_filter(self) -> dict[str, Any]:
+    def _candidate_filter(self, category_cond: dict[str, Any] | None = None) -> dict[str, Any]:
         """Videos eligible for posting: successful output, not bad, never
-        posted (posted_in empty), and not claimed by another running post."""
-        return {
+        posted (posted_in empty), and not claimed by another running post.
+        ``category_cond`` optionally restricts the pool to one category
+        bucket (see ``_category_condition``)."""
+        base: dict[str, Any] = {
             "status": "success",
             "output": {"$ne": None},
             "bad_result": {"$ne": True},
@@ -821,16 +1055,26 @@ class AutoPostWorker:
                 {"posted_in": ""},
             ],
         }
+        if category_cond:
+            cond = dict(category_cond)
+            cat_or = cond.pop("$or", None)
+            if cat_or is not None:
+                base["$and"] = [{"$or": cat_or}]
+            base.update(cond)
+        return base
 
-    def _claim_next_unposted(self, execution_id: str) -> dict[str, Any]:
+    def _claim_next_unposted(
+        self, execution_id: str, category_cond: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Claim one random eligible video — race-safe via findOneAndUpdate.
 
-        Draws a handful of random candidates (Mongo ``$sample``), then
+        Draws a handful of random candidates (Mongo ``$sample``) — restricted
+        to ``category_cond``'s bucket when a category policy is active — then
         atomically claims the first one that still matches the eligibility
         filter. Two concurrent executions can therefore never claim the
         same video: the loser's update simply matches nothing.
         """
-        base = self._candidate_filter()
+        base = self._candidate_filter(category_cond)
         or_clause = base.pop("$or", None)
         candidates: list[dict[str, Any]] = []
         try:

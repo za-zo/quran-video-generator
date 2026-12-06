@@ -3,14 +3,25 @@
 /**
  * ManualPostModal — "Post now" dialog for the Buffer publishing lane.
  *
- * Fields are pre-filled with the auto-post config defaults:
- *   - platform: "config default", "random" (least-posted platform) or one
- *     of the channels CACHED from Buffer ("TikTok - Coran TikTok") — no
- *     API request is spent to fill this list;
- *   - caption: optional manual override. Empty = the config caption policy
- *     applies (random least-used / selected captions), resolved by the
- *     worker at post time.
- * The post is ALWAYS published directly on the page (Buffer shareNow).
+ * A single toggle at the top simplifies the whole popup:
+ *
+ *   USE DEFAULT CONFIG (ON by default) — the run takes the platform AND
+ *   the category policy straight from the Auto Post settings; only the
+ *   caption may still be overridden below.
+ *
+ *   OFF — the two config sections appear and can override the defaults
+ *   for this one run:
+ *     - PLATFORM: "random" (least-posted platform) or one of the channels
+ *       CACHED from Buffer ("TikTok - Coran TikTok") — no API request is
+ *       spent to fill this list;
+ *     - CATEGORIES: "random + min usage" (the least-posted category that
+ *       still has an eligible video) or a hand-picked selection (same
+ *       rotation, restricted to the selection; one pick = always it).
+ *
+ * The caption is ALWAYS an optional override: empty = the config caption
+ * policy applies (random least-used / selected captions), resolved by the
+ * worker at post time. The post is ALWAYS published directly on the page
+ * (Buffer shareNow).
  *
  * On success the modal closes and the caller opens the live logs popup,
  * where the new post execution pops in (SSE) as the worker picks it up.
@@ -18,6 +29,11 @@
 
 import { useEffect, useState } from "react";
 import type { AutoPostStatus } from "@/lib/types";
+import { Toggle } from "@/components/Toggle";
+import {
+  CategoryPicker,
+  type SelectedCategory,
+} from "@/components/CategoryPicker";
 
 export type ChannelOption = { id: string; label: string };
 
@@ -30,26 +46,41 @@ export function ManualPostModal({
 }: {
   open: boolean;
   onClose: () => void;
-  /** Auto-post config (pre-fill). Null = defaults. */
+  /** Auto-post config (default policy summary). Null = defaults. */
   config: AutoPostStatus | null;
   /** Cached supported channels — [{ id, label: "TikTok - Coran TikTok" }]. */
   channels: ChannelOption[];
   onTriggered: (executionId: string) => void;
 }) {
-  const [platform, setPlatform] = useState("");
+  // "Use default config" — ON by default, reset every time the popup opens.
+  const [useDefaults, setUseDefaults] = useState(true);
+  const [platform, setPlatform] = useState("random");
+  const [randomCategory, setRandomCategory] = useState(true);
+  const [selectedCategories, setSelectedCategories] = useState<SelectedCategory[]>([]);
   const [caption, setCaption] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // The default policy this run will use when the toggle stays ON.
   const defaultTarget = config?.platform_target ?? "random";
   const defaultTargetLabel =
     defaultTarget === "random"
-      ? "random"
+      ? "random (least-posted platform)"
       : channels.find((c) => c.id === defaultTarget)?.label ?? defaultTarget;
+  const defaultCategoriesLabel =
+    config?.category_mode === "selected"
+      ? `${config.selected_categories?.length ?? 0} selected categor${(config.selected_categories?.length ?? 0) === 1 ? "y" : "ies"}`
+      : "random (least-posted category)";
+
+  // Category names for the default summary chips.
+  const defaultCategoryNames = (config?.selected_categories ?? []).map((c) => c.name);
 
   useEffect(() => {
     if (open) {
-      setPlatform("");
+      setUseDefaults(true);
+      setPlatform("random");
+      setRandomCategory(true);
+      setSelectedCategories([]);
       setCaption("");
       setError(null);
     }
@@ -66,18 +97,40 @@ export function ManualPostModal({
 
   if (!open) return null;
 
+  /** Client-side guard mirroring the server validation. */
+  function validate(): string | null {
+    if (!useDefaults && !randomCategory && selectedCategories.length === 0) {
+      return "select at least one category, or re-enable random category";
+    }
+    return null;
+  }
+
   async function submit() {
-    setSubmitting(true);
     setError(null);
+    const clientError = validate();
+    if (clientError) {
+      setError(clientError);
+      return;
+    }
+    setSubmitting(true);
     try {
-      const body: Record<string, unknown> = {};
-      if (platform) body.platform = platform;
-      // Always publish DIRECTLY (shareNow) — the user requirement: videos
-      // go live on the page immediately, never scheduled for a later date.
-      body.post_mode = "now";
-      // caption: always send — empty string means "apply the config caption
-      // policy" (random least-used / the selected captions).
-      body.caption = caption.trim();
+      const body: Record<string, unknown> = {
+        // The platform + category policy toggle.
+        use_defaults: useDefaults,
+        // Always publish DIRECTLY (shareNow) — the user requirement: videos
+        // go live on the page immediately, never scheduled for a later date.
+        post_mode: "now",
+        // caption: always send — empty string means "apply the config caption
+        // policy" (random least-used / the selected captions).
+        caption: caption.trim(),
+      };
+      if (!useDefaults) {
+        body.platform = platform || "random";
+        body.category_mode = randomCategory ? "random" : "selected";
+        body.selected_category_ids = randomCategory
+          ? []
+          : selectedCategories.map((c) => c._id);
+      }
 
       const res = await fetch("/api/auto-post/run-now", {
         method: "POST",
@@ -127,55 +180,150 @@ export function ManualPostModal({
             ✕
           </button>
         </div>
-        <p className="text-sm text-mute mb-8">
-          The worker picks a random unposted, non-bad video, uploads it to
-          Buffer and publishes it DIRECTLY on the page (share now). The
-          caption comes from the config policy unless overridden below.
+        <p className="text-sm text-mute mb-6">
+          The worker picks an unposted, non-bad video, uploads it to Buffer and
+          publishes it DIRECTLY on the page (share now).
         </p>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-2 mb-6">
-          <div>
-            <label className="block eyebrow mb-3">PLATFORM</label>
-            <select
-              className="field-input"
-              value={platform}
-              onChange={(e) => setPlatform(e.target.value)}
-              disabled={submitting}
-            >
-              <option value="">Config default ({defaultTargetLabel})</option>
-              <option value="random">Random (least-posted platform)</option>
-              {channels.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.label}
-                </option>
-              ))}
-            </select>
-            <p className="text-2xs text-mute mt-2">
-              {channels.length > 0
-                ? "pick a channel, or random to spread content evenly"
-                : "no channel cached yet — refresh in the Auto Post settings"}
-            </p>
-          </div>
-          <div className="flex items-center">
-            <div className="w-full">
-              <div className="flex items-center gap-2.5">
-                <span
-                  className="inline-block w-1.5 h-1.5 rounded-full bg-success shrink-0"
-                  aria-hidden
-                />
-                <span className="font-mono text-sm text-ink">
-                  Publishes directly (share now)
-                </span>
-              </div>
-              <p className="text-2xs text-mute mt-2">
-                the video goes live on the page immediately — no queue, no
-                scheduled date
+        {/* The simplifying toggle: run with the saved defaults, or override. */}
+        <div className="hairline-all bg-paperSoft/60 px-5 py-4 mb-6">
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <div>
+              <div className="eyebrow mb-1">USE DEFAULT CONFIG</div>
+              <p className="text-2xs text-mute">
+                ON = this run uses the platform and the category policy from
+                the Auto Post settings. OFF = pick them for this run only.
               </p>
             </div>
+            <Toggle
+              on={useDefaults}
+              onToggle={(next) => {
+                setError(null);
+                setUseDefaults(next);
+              }}
+              disabled={submitting}
+            />
           </div>
+
+          {useDefaults && (
+            <div className="mt-4 space-y-1.5">
+              <div className="flex items-baseline gap-2.5">
+                <span className="text-2xs text-mute font-mono uppercase tracking-wide-2 shrink-0 w-20">
+                  platform
+                </span>
+                <span className="text-sm text-ink truncate" title={defaultTargetLabel}>
+                  {defaultTargetLabel}
+                </span>
+              </div>
+              <div className="flex items-baseline gap-2.5">
+                <span className="text-2xs text-mute font-mono uppercase tracking-wide-2 shrink-0 w-20">
+                  categories
+                </span>
+                <span
+                  className="text-sm text-ink truncate"
+                  title={
+                    config?.category_mode === "selected"
+                      ? defaultCategoryNames.join(", ")
+                      : undefined
+                  }
+                >
+                  {defaultCategoriesLabel}
+                  {config?.category_mode === "selected" && defaultCategoryNames.length > 0 && (
+                    <span className="text-mute">
+                      {" "}
+                      — {defaultCategoryNames.slice(0, 3).join(", ")}
+                      {defaultCategoryNames.length > 3 ? "…" : ""}
+                    </span>
+                  )}
+                </span>
+              </div>
+              {config?.category_mode === "selected" &&
+                (config.selected_categories?.length ?? 0) === 0 && (
+                  <p className="text-2xs text-warn font-mono mt-2">
+                    ⚠ the default config has no category selected — this post
+                    will stop (no category = no post). Turn the toggle off to
+                    pick one.
+                  </p>
+                )}
+            </div>
+          )}
         </div>
 
-        <div className="mb-2">
+        {/* The two override configs — only when the toggle is OFF. */}
+        {!useDefaults && (
+          <div className="space-y-6 mb-2">
+            <div>
+              <label className="block eyebrow mb-3">PLATFORM</label>
+              <select
+                className="field-input"
+                value={platform}
+                onChange={(e) => setPlatform(e.target.value)}
+                disabled={submitting}
+              >
+                <option value="random">Random (least-posted platform)</option>
+                {channels.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-2xs text-mute mt-2">
+                {channels.length > 0
+                  ? "pick a channel, or random to spread content evenly"
+                  : "no channel cached yet — refresh in the Auto Post settings"}
+              </p>
+            </div>
+
+            <div className="hairline-t pt-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4">
+                <div>
+                  <div className="eyebrow mb-3">RANDOM CATEGORY (LEAST-POSTED FIRST)</div>
+                  <Toggle
+                    on={randomCategory}
+                    onToggle={(next) => {
+                      setError(null);
+                      setRandomCategory(next);
+                    }}
+                    disabled={submitting}
+                  />
+                  <p className="text-2xs text-mute mt-3">
+                    ON = the worker takes the category with the fewest posted
+                    videos that still has an eligible video. OFF = post only
+                    from the categories you pick →
+                  </p>
+                </div>
+                <div>
+                  {!randomCategory ? (
+                    <>
+                      <div className="eyebrow mb-3">CATEGORIES TO USE (LEAST-POSTED FIRST)</div>
+                      <CategoryPicker
+                        selected={selectedCategories}
+                        onChange={(next) => {
+                          setError(null);
+                          setSelectedCategories(next);
+                        }}
+                        disabled={submitting}
+                      />
+                      <p className="text-2xs text-mute mt-3">
+                        one category = always that one · several = the
+                        least-posted of them.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <div className="eyebrow mb-3">CATEGORIES TO USE</div>
+                      <p className="text-sm text-mute italic">
+                        disable random category to pick specific categories.
+                      </p>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="mt-6">
           <label className="block eyebrow mb-3">CAPTION (OPTIONAL OVERRIDE)</label>
           <textarea
             className="field-input min-h-[96px] resize-y"
