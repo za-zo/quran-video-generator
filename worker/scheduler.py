@@ -67,6 +67,7 @@ from pymongo.database import Database  # noqa: E402
 
 from src.database.mongo_client import get_db  # noqa: E402
 from src.utils.logger import get_logger  # noqa: E402
+from worker.poster import AutoPostWorker  # noqa: E402
 
 log = get_logger("worker.scheduler")
 
@@ -218,6 +219,9 @@ class SchedulerWorker:
         self._stop = threading.Event()
         self._is_leader = False
         self._last_due_wait_log = 0.0
+        # Buffer social-publishing lane (worker/poster.py) — same process,
+        # same advisory leadership: only the leader runs posts.
+        self.poster = AutoPostWorker(db)
 
     # --- Public API -----------------------------------------------------------
 
@@ -225,6 +229,7 @@ class SchedulerWorker:
         log.info("scheduler worker started (id=%s, poll=%.0fs, max_run=%ds)",
                  self.worker_id, self.poll_seconds, self.max_run_seconds)
         self._recover_stale_runs()
+        self.poster.recover_stale()
         signal.signal(signal.SIGTERM, self._handle_signal)
         signal.signal(signal.SIGINT, self._handle_signal)
         while not self._stop.is_set():
@@ -245,6 +250,13 @@ class SchedulerWorker:
 
         if not self._is_leader:
             return  # another replica owns the queue; keep heartbeating only
+
+        # --- Auto-post lane (Buffer social publishing) ------------------------
+        # Isolated so a Buffer/API hiccup can never stall video production.
+        try:
+            self.poster.tick()
+        except Exception:
+            log.exception("auto-post tick failed (continuing)")
 
         active = len(self._handles)
         max_concurrent = self._clamp_max_concurrent(cfg.get("max_concurrent_runs"))
@@ -333,10 +345,13 @@ class SchedulerWorker:
         subprocesses are gone. Mark them failed and leave a log line so the
         operator sees what happened in the popup. Queued runs are kept:
         they are picked up on the first tick. GitHub-triggered runs are
-        never touched (they may genuinely be running on Actions).
+        never touched (they may genuinely be running on Actions). Post
+        executions (``kind: "post"``) are recovered by the poster lane,
+        which also releases their video claims.
         """
         query = {"status": {"$in": ["running", "starting"]},
-                 "trigger": {"$in": ["auto", "manual"]}}
+                 "trigger": {"$in": ["auto", "manual"]},
+                 "kind": {"$ne": "post"}}
         for doc in self.executions.find(query):
             self.executions.update_one(
                 {"_id": doc["_id"]},
@@ -427,7 +442,9 @@ class SchedulerWorker:
     def _start_queued(self, slots: int) -> None:
         if slots <= 0:
             return
-        docs = list(self.executions.find({"status": "queued"}).sort("created_at", 1).limit(slots))
+        docs = list(self.executions.find(
+            {"status": "queued", "kind": {"$ne": "post"}}
+        ).sort("created_at", 1).limit(slots))
         for doc in docs:
             execution_id = str(doc["_id"])
             if execution_id in self._handles:
@@ -725,6 +742,11 @@ class SchedulerWorker:
                               "error_message": "worker shut down while the run was active"}},
                 )
         self._heartbeat()
+        # Buffer publishing lane: cancel live posts, release video claims.
+        try:
+            self.poster.shutdown()
+        except Exception:
+            log.exception("poster shutdown failed")
         log.info("scheduler worker stopped")
 
 
@@ -756,6 +778,7 @@ def main(argv: list[str] | None = None) -> int:
     worker = SchedulerWorker(db)
     if args.recover_only:
         worker._recover_stale_runs()
+        worker.poster.recover_stale()
         return 0
     if args.once:
         worker.tick()

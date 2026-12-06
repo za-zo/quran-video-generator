@@ -40,6 +40,7 @@ const STATUS_TABS = [
   { label: "success", value: "success" },
   { label: "failed", value: "failed" },
   { label: "partial", value: "partial" },
+  { label: "skipped", value: "skipped" },
   { label: "canceled", value: "canceled" },
 ];
 
@@ -48,6 +49,12 @@ const TRIGGER_TABS = [
   { label: "auto", value: "auto" },
   { label: "manual", value: "manual" },
   { label: "github", value: "github" },
+];
+
+const KIND_TABS = [
+  { label: "all", value: null },
+  { label: "production", value: "pipeline" },
+  { label: "posts", value: "post" },
 ];
 
 const SORT_OPTIONS = [
@@ -84,6 +91,7 @@ export function ExecutionsView() {
 
   const status = searchParams.get("status");
   const trigger = searchParams.get("trigger");
+  const kind = searchParams.get("kind");
   const from = searchParams.get("from");
   const to = searchParams.get("to");
   const q = searchParams.get("q") ?? "";
@@ -235,6 +243,7 @@ export function ExecutionsView() {
   const totalPages = data?.totalPages ?? 1;
   const currentPage = data?.page ?? page;
   const autoRun = data?.autoRun;
+  const autoPost = data?.autoPost;
 
   return (
     <>
@@ -290,6 +299,29 @@ export function ExecutionsView() {
               </span>
             )}
 
+            {autoPost?.enabled && (
+              <Link
+                href="/auto-post"
+                className="num text-2xs text-inkSoft hairline-all px-3 py-1.5 hover:bg-paperRaised transition-colors flex items-center gap-2"
+                title="open auto-post settings"
+              >
+                <span className="text-mute uppercase tracking-wide-2">NEXT POST</span>
+                <CountdownTimer
+                  target={autoPost.nextPostAt}
+                  dueLabel="due — waiting for a slot"
+                />
+              </Link>
+            )}
+
+            {autoPost && !autoPost.workerOnline && (
+              <span
+                className="num text-2xs text-warn hairline-all px-3 py-1.5 uppercase tracking-wide-2"
+                title="the posting worker is not heartbeating — queued posts will wait"
+              >
+                POSTER OFFLINE
+              </span>
+            )}
+
             <button type="button" className="btn-primary" onClick={() => setManualOpen(true)}>
               ▸ Run now
             </button>
@@ -335,6 +367,24 @@ export function ExecutionsView() {
                 </button>
               ))}
             </div>
+          </div>
+          {/* Kind tabs: production runs vs social posts */}
+          <div className="flex items-center gap-1 flex-wrap">
+            <span className="eyebrow mr-1">TYPE</span>
+            {KIND_TABS.map((t) => (
+              <button
+                key={t.label}
+                type="button"
+                onClick={() => setParams({ kind: t.value })}
+                className={`px-3 py-1.5 text-xs uppercase tracking-wide-2 font-mono transition-colors ${
+                  kind === t.value || (!kind && !t.value)
+                    ? "bg-ink text-paper"
+                    : "text-mute hover:text-ink hover:bg-paperRaised"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
 
           {/* Search + date range */}
@@ -389,7 +439,7 @@ export function ExecutionsView() {
                   {p.label}
                 </button>
               ))}
-              {(q || hasDateFilter || status || trigger) && (
+              {(q || hasDateFilter || status || trigger || kind) && (
                 <button
                   type="button"
                   onClick={() => {

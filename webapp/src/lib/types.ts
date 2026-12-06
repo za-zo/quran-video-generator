@@ -56,13 +56,33 @@ export type ExecutionRunStatus =
   | "success"
   | "failed"
   | "partial"
-  | "canceled";
+  | "canceled"
+  | "skipped";
 export type ExecutionSliceStatus = "pending" | "success" | "failed" | "canceled";
 export type ExecutionTrigger = "auto" | "manual" | "github";
 
 /** Live statuses (a run that hasn't reached a final state yet). */
 export const LIVE_RUN_STATUSES = ["queued", "starting", "running"] as const;
-export const FINAL_RUN_STATUSES = ["success", "failed", "partial", "canceled"] as const;
+export const FINAL_RUN_STATUSES = [
+  "success",
+  "failed",
+  "partial",
+  "canceled",
+  "skipped",
+] as const;
+
+/** What a run is: a video-production pipeline run, or a Buffer post. */
+export type ExecutionKind = "pipeline" | "post";
+
+/** Platforms the auto-post worker can publish to (Buffer channels). */
+export const SUPPORTED_PLATFORMS = ["tiktok", "instagram", "facebook"] as const;
+export type Platform = (typeof SUPPORTED_PLATFORMS)[number];
+export type PlatformTarget = "random" | Platform;
+export const PLATFORM_TARGETS = ["random", ...SUPPORTED_PLATFORMS] as const;
+
+/** How the Buffer post is scheduled: publish now / add to queue / draft. */
+export type PostMode = "now" | "queue" | "draft";
+export const POST_MODES = ["now", "queue", "draft"] as const;
 
 /**
  * Run params as exposed on the auto-run config and echoed on every
@@ -97,10 +117,12 @@ export interface ExecutionRunDoc {
   trigger?: ExecutionTrigger | null;
   /** Human-friendly label shown in the UI (auto-20260106-143000 …). */
   run_label?: string | null;
-  params?: RunParams | null;
+  /** "pipeline" (video production) | "post" (Buffer publish) | null (legacy). */
+  kind?: ExecutionKind | null;
+  params?: RunParams | PostRunParams | null;
   created_at: Date | string;
   started_at?: Date | string | null;
-  completed_at: Date | string | null;
+  completed_at?: Date | string | null;
   success_count: number;
   failed_count: number;
   total_slices: number;
@@ -108,6 +130,10 @@ export interface ExecutionRunDoc {
   cancel_requested?: boolean;
   pid?: number | null;
   heartbeat_at?: Date | string | null;
+  /** Post runs only: where the video was published. */
+  posted_platform?: Platform | null;
+  posted_in?: string | null;
+  buffer_post_id?: string | null;
 }
 
 export interface ExecutionLogsDoc {
@@ -143,6 +169,57 @@ export interface SchedulerConfigDoc {
  */
 export type SchedulerConfigRaw = { _id: string; [key: string]: any };
 
+/** Params carried by a post execution (kind: "post"). */
+export interface PostRunParams {
+  platform: PlatformTarget;
+  caption: string;
+  post_mode: PostMode;
+}
+
+export const DEFAULT_POST_PARAMS: PostRunParams = {
+  platform: "random",
+  caption: "",
+  post_mode: "now",
+};
+
+/** Settings stored in the autopost_config collection (single doc). */
+export interface AutoPostConfigDoc {
+  _id: "global";
+  enabled: boolean;
+  interval_minutes: number;
+  max_concurrent_posts: number;
+  platform_target: PlatformTarget;
+  caption: string;
+  post_mode: PostMode;
+  next_post_at: Date | string | null;
+  last_auto_post_at?: Date | string | null;
+  last_auto_post_id?: string | null;
+  last_heartbeat_at?: Date | string | null;
+  worker_id?: string | null;
+  updated_at?: Date | string | null;
+}
+
+export type AutoPostConfigRaw = { _id: string; [key: string]: any };
+
+/** Computed status returned by GET/PUT /api/auto-post/config. */
+export interface AutoPostStatus extends AutoPostConfigDoc {
+  /** Worker heartbeat fresh (< 30s) — poster lane is alive. */
+  worker_online: boolean;
+  running_count: number;
+  queued_count: number;
+  /** Successful slice outputs not yet posted/bad — the posting backlog. */
+  unposted_count: number;
+  /** A Buffer key is available (config doc or BUFFER_API_KEY env). */
+  api_key_set: boolean;
+  /** Masked preview of the effective key, e.g. "••••ab12". */
+  api_key_masked: string | null;
+  /** True when the effective key comes from the environment. */
+  api_key_from_env: boolean;
+  /** Server clock, so clients can render countdowns without clock skew. */
+  server_now: string;
+  message?: string;
+}
+
 /** Computed status returned by GET/PUT /api/auto-run/config. */
 export interface AutoRunStatus extends SchedulerConfigDoc {
   /** Worker heartbeat fresh (< 30s) — scheduler daemon is alive. */
@@ -164,6 +241,13 @@ export interface ExecutionsPageData {
   autoRun: {
     enabled: boolean;
     nextRunAt: string | null;
+    workerOnline: boolean;
+    runningCount: number;
+    queuedCount: number;
+  };
+  autoPost?: {
+    enabled: boolean;
+    nextPostAt: string | null;
     workerOnline: boolean;
     runningCount: number;
     queuedCount: number;

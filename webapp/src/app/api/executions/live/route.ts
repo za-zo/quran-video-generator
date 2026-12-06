@@ -26,6 +26,7 @@ import { getDb } from "@/lib/mongo";
 import {
   fetchExecutionsPage,
   fetchAutoRunSummary,
+  fetchAutoPostSummary,
   type ExecutionsQueryInput,
 } from "@/lib/executionsQuery";
 
@@ -39,6 +40,7 @@ export async function GET(req: NextRequest) {
   const query: ExecutionsQueryInput = {
     status: sp.get("status"),
     trigger: sp.get("trigger"),
+    kind: sp.get("kind"),
     from: sp.get("from"),
     to: sp.get("to"),
     q: sp.get("q"),
@@ -84,8 +86,11 @@ export async function GET(req: NextRequest) {
         inFlight = true;
         try {
           const pageData = await fetchExecutionsPage(db, query);
-          const autoRun = await fetchAutoRunSummary(db);
-          const payload = { ...pageData, autoRun };
+          const [autoRun, autoPost] = await Promise.all([
+            fetchAutoRunSummary(db),
+            fetchAutoPostSummary(db),
+          ]);
+          const payload = { ...pageData, autoRun, autoPost };
 
           // Digest = everything the table renders. Only push when it changed
           // so idle connections stay silent (keepalive pings only).
@@ -94,7 +99,7 @@ export async function GET(req: NextRequest) {
               r._id, r.status, r.success_count, r.failed_count,
               r.total_slices, r.cancel_requested,
             ]),
-          ) + `|${payload.total}|${JSON.stringify(payload.autoRun)}`;
+          ) + `|${payload.total}|${JSON.stringify(payload.autoRun)}|${JSON.stringify(payload.autoPost)}`;
 
           if (digest !== lastDigest) {
             lastDigest = digest;

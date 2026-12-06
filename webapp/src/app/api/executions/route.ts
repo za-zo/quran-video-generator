@@ -33,6 +33,7 @@ import { normalizeRunParams } from "@/lib/params";
 import {
   fetchExecutionsPage,
   fetchAutoRunSummary,
+  fetchAutoPostSummary,
   type ExecutionsQueryInput,
 } from "@/lib/executionsQuery";
 
@@ -53,6 +54,7 @@ export async function GET(req: NextRequest) {
     const query: ExecutionsQueryInput = {
       status: sp.get("status"),
       trigger: sp.get("trigger"),
+      kind: sp.get("kind"),
       from: sp.get("from"),
       to: sp.get("to"),
       q: sp.get("q"),
@@ -62,8 +64,11 @@ export async function GET(req: NextRequest) {
       pageSize: sp.get("pageSize"),
     };
     const pageData = await fetchExecutionsPage(db, query);
-    const autoRun = await fetchAutoRunSummary(db);
-    return NextResponse.json({ ...pageData, autoRun });
+    const [autoRun, autoPost] = await Promise.all([
+      fetchAutoRunSummary(db),
+      fetchAutoPostSummary(db),
+    ]);
+    return NextResponse.json({ ...pageData, autoRun, autoPost });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "failed to list executions" },

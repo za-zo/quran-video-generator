@@ -8,6 +8,16 @@ const STATUS_STYLES: Record<string, { label: string; dot: string; text: string }
     dot: "bg-warn",
     text: "text-warn",
   },
+  queued: {
+    label: "QUEUED",
+    dot: "bg-mute",
+    text: "text-mute",
+  },
+  starting: {
+    label: "STARTING",
+    dot: "bg-accent",
+    text: "text-accent",
+  },
   success: {
     label: "SUCCESS",
     dot: "bg-success",
@@ -20,6 +30,11 @@ const STATUS_STYLES: Record<string, { label: string; dot: string; text: string }
   },
   canceled: {
     label: "CANCELED",
+    dot: "bg-mute",
+    text: "text-mute",
+  },
+  skipped: {
+    label: "SKIPPED",
     dot: "bg-mute",
     text: "text-mute",
   },

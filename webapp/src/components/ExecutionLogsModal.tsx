@@ -20,7 +20,11 @@ import Link from "next/link";
 import { StatusBadge } from "./StatusBadge";
 import { TriggerBadge } from "./TriggerBadge";
 import { formatTimestamp } from "@/lib/format";
-import type { ExecutionRunDoc, RunParams } from "@/lib/types";
+import type {
+  ExecutionRunDoc,
+  PostRunParams,
+  RunParams,
+} from "@/lib/types";
 
 const MAX_RENDERED_LINES = 1500;
 
@@ -126,9 +130,20 @@ export function ExecutionLogsModal({
 
   const run = execution;
   const live = run ? ["queued", "starting", "running"].includes(run.status) : false;
-  const params = run?.params as RunParams | null | undefined;
+  const isPost = run?.kind === "post";
+  const postParams = (isPost ? run?.params : null) as PostRunParams | null | undefined;
+  const params = (!isPost ? run?.params : null) as RunParams | null | undefined;
 
   const paramChips = useMemo(() => {
+    if (postParams) {
+      const chips: { label: string; value: string }[] = [
+        { label: "platform", value: postParams.platform || "random" },
+        { label: "mode", value: postParams.post_mode || "now" },
+      ];
+      if (postParams.caption)
+        chips.push({ label: "caption", value: postParams.caption.slice(0, 40) });
+      return chips;
+    }
     if (!params) return [];
     const chips: { label: string; value: string }[] = [
       { label: "audios", value: String(params.audio_count) },
@@ -143,7 +158,8 @@ export function ExecutionLogsModal({
     if (params.log_level && params.log_level !== "INFO")
       chips.push({ label: "logs", value: params.log_level });
     return chips;
-  }, [params]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params, postParams]);
 
   const visibleLines = useMemo(
     () => lines.slice(-MAX_RENDERED_LINES),
@@ -214,9 +230,11 @@ export function ExecutionLogsModal({
                 {run?.cancel_requested || canceling ? "Canceling…" : "Cancel run"}
               </button>
             )}
-            <Link href={`/executions/${executionId}`} className="btn-ghost" onClick={(e) => e.stopPropagation()}>
-              Slices →
-            </Link>
+            {run?.kind !== "post" && (
+              <Link href={`/executions/${executionId}`} className="btn-ghost" onClick={(e) => e.stopPropagation()}>
+                Slices →
+              </Link>
+            )}
             <button
               type="button"
               onClick={onClose}

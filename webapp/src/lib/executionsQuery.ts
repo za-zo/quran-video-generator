@@ -5,9 +5,12 @@
  *
  * Supported URL params:
  *   status   all | queued | running | success | failed | partial | canceled
- *            ("running" also matches "starting")
+ *            | skipped ("running" also matches "starting")
  *   trigger  all | auto | manual | github ("github" = legacy runs
  *            without a trigger field, i.e. triggered by GitHub Actions)
+ *   kind     all | pipeline | post ("pipeline" = video production runs,
+ *            including legacy docs without a kind field; "post" = Buffer
+ *            publishing runs)
  *   from     ISO date — created_at >= from
  *   to       ISO date — created_at <= to
  *   q        free-text search on run_label / github_run_id (regex-escaped)
@@ -31,11 +34,13 @@ export const STATUS_FILTERS = [
   "failed",
   "partial",
   "canceled",
+  "skipped",
 ] as const;
 
 export type ExecutionsQueryInput = {
   status?: string | null;
   trigger?: string | null;
+  kind?: string | null;
   from?: string | null;
   to?: string | null;
   q?: string | null;
@@ -72,6 +77,15 @@ export function buildExecutionFilter(params: ExecutionsQueryInput) {
     and.push({
       $or: [{ trigger: { $exists: false } }, { trigger: null }, { trigger: "github" }],
     });
+  }
+
+  // Kind filter: "post" = Buffer publishing runs (kind: "post");
+  // "pipeline" = video production runs (docs without a kind field are
+  // legacy pipeline runs).
+  if (params.kind === "post") {
+    and.push({ kind: "post" });
+  } else if (params.kind === "pipeline") {
+    and.push({ kind: { $ne: "post" } });
   }
 
   const timeRange: Record<string, unknown> = {};
@@ -145,6 +159,35 @@ export async function fetchExecutionsPage(db: Db, params: ExecutionsQueryInput) 
     page,
     pageSize,
     counts: { running, queued },
+  };
+}
+
+/** Lightweight auto-post summary included in list payloads (next post chip). */
+export async function fetchAutoPostSummary(db: Db) {
+  const cfg = await db
+    .collection<SchedulerConfigRaw>("autopost_config")
+    .findOne({ _id: "global" });
+  const enabled = Boolean(cfg?.enabled);
+  const lastHeartbeat = cfg?.last_heartbeat_at
+    ? new Date(cfg.last_heartbeat_at as any)
+    : null;
+  const workerOnline =
+    !!lastHeartbeat && Date.now() - lastHeartbeat.getTime() < 30_000;
+  const nextPostAt = cfg?.next_post_at
+    ? new Date(cfg.next_post_at as any).toISOString()
+    : null;
+  const [runningCount, queuedCount] = await Promise.all([
+    db
+      .collection("executions")
+      .countDocuments({ kind: "post", status: { $in: ["running", "starting"] } }),
+    db.collection("executions").countDocuments({ kind: "post", status: "queued" }),
+  ]);
+  return {
+    enabled,
+    nextPostAt,
+    workerOnline,
+    runningCount,
+    queuedCount,
   };
 }
 

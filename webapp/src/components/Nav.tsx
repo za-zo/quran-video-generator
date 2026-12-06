@@ -69,6 +69,7 @@ export function Nav() {
     { href: "/videos", label: "Videos", count: counts.videos, eyebrow: "MEDIA" },
     { href: "/auto-run", label: "Auto Run", count: null, eyebrow: "PIPELINE" },
     { href: "/executions", label: "Executions", count: counts.execs, eyebrow: "PIPELINE" },
+    { href: "/auto-post", label: "Auto Post", count: null, eyebrow: "PUBLISHING" },
     { href: "/outputs", label: "Outputs", count: counts.outputs, eyebrow: "GALLERY" },
   ];
 

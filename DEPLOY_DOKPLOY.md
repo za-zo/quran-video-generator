@@ -91,6 +91,58 @@ Optional:
 That's it. From now on videos are produced in the background, entirely
 managed from the webapp.
 
+## 6. (Optional) Auto-posting to TikTok / Instagram / Facebook via Buffer
+
+Auto Post picks the videos the pipeline produces (the /outputs gallery)
+and publishes them for you through **Buffer** — no more manual posting.
+
+**One-time setup (5 minutes, no env var needed):**
+
+1. **Create a Buffer account** at <https://buffer.com> and connect your
+   social channels (TikTok, Instagram, Facebook) inside Buffer:
+   *publish.buffer.com → Channels*. Channels can only be connected
+   inside Buffer — the API cannot connect them for you — but the webapp
+   lists and validates them.
+2. **Create a personal API key**: *publish.buffer.com → Settings → API*
+   (the account email must be verified) → *+ New Key*.
+3. In the webapp open **Auto Post** (sidebar → PUBLISHING), paste the key
+   in **Buffer connection** and **Save key**.
+4. Click **Test connection** — the page lists every channel your Buffer
+   account sees and marks the ones auto-post can publish to.
+
+**Then configure:**
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| Auto post | OFF | the master toggle (same behaviour as auto-run) |
+| Interval | 60 min | time between two scheduled posts |
+| Max posts at once | 1 | parallel post executions |
+| Platform | random | `tiktok` / `instagram` / `facebook` / **random** = each post goes to the platform with the fewest posts so far (even spread) |
+| Scheduling | now | `now` = publish immediately · `queue` = Buffer's posting queue · `draft` = save as draft in Buffer |
+| Global caption | — | used by every post; supports `{{audio_name}}` and `{{video_url}}` placeholders; “Post now” can override it per run |
+
+**How a post executes** (watch it live in the popup, same as a run):
+
+1. the worker resolves the platform → channel (least-used channel when
+   you have several on the same platform);
+2. it claims a random **unposted, non-bad** video — atomically with
+   MongoDB `findOneAndUpdate`, so parallel posts can never pick the same
+   video — and marks it claimed;
+3. it uploads the MP4 to Buffer from its Cloudinary URL and waits for
+   processing;
+4. it creates the post; on success the video is marked as **posted**
+   (`posted_in` + platform on the /outputs page), on failure the claim is
+   released so a later post can retry it.
+
+Notes:
+- Buffer's **free plan** limits the queue to 10 scheduled posts per
+  channel — with the default `now` mode posts publish immediately and
+  never pile up.
+- Posts appear in **Executions** with the `posts` type filter, with the
+  same live logs, cancel, date filters and pagination as runs.
+- Prefer a dry run? Set Scheduling to `draft` first, check the drafts in
+  Buffer, then switch to `now`.
+
 ---
 
 ## How the background production works
@@ -120,6 +172,11 @@ webapp /auto-run  ──PUT──►  MongoDB scheduler_config (enabled, interva
   runs simply execute after the restart.
 - **Crash-safety**: if the container restarts mid-run, the run is
   marked `failed` with a clear message on the next boot.
+- **Auto-post lane**: the same worker also runs the Buffer publishing
+  queue (`worker/poster.py`, managed from `/auto-post`) — a separate
+  interval, its own concurrency limit, and the same live logs.
+  A Buffer hiccup can never stall video production: the lanes are
+  isolated.
 
 ## GitHub Actions
 
